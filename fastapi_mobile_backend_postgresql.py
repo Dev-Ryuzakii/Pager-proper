@@ -95,6 +95,7 @@ import reminders  # reminders table
 import org_roles  # roles, group policies, contact matches
 import whiteboards  # standalone org/group whiteboards
 import ai_agents  # AI page conversations and agent runs
+import drive  # user-facing Drive and Docs (drive/); defines its tables on Base
 from calendar_pages import calendar_page
 from channels import install_channel_routes, search_channel_rows
 from meeting_notes import install_meeting_notes_routes
@@ -13980,6 +13981,7 @@ reminders.install_reminder_routes(app, get_current_user, get_database_session)
 org_roles.install_org_role_routes(app, get_current_user, get_database_session, _audit)
 whiteboards.install_whiteboard_routes(app, get_current_user, get_database_session, _notify_users)
 ai_agents.install_ai_routes(app, get_current_user, get_database_session, _notify_users)
+drive.install_drive_routes(app, get_current_user, get_database_session, _audit, _notify_users)
 
 
 # ─── Profile picture ─────────────────────────────────────────────────────────

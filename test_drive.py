@@ -1,0 +1,405 @@
+"""Drive, Docs, WOPI and download approval.
+
+Runs the drive package on a small FastAPI app over in-memory SQLite, with a
+test login dependency (X-Test-User header) in place of session tokens. Set
+DRIVE_TEST_DATABASE_URL to a throwaway PostgreSQL database to run the same
+tests there (every table is dropped after each test).
+"""
+
+import os
+from datetime import timedelta
+
+import pytest
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import drive
+from database_models import Base, Organization, User
+from drive.content import now
+from drive.models import DocumentVersion, DownloadGrant, DownloadRequest, DriveItem
+from drive.storage import LocalBlobStorage, set_storage
+from org_privileges import has_org_privilege, org_privilege_set
+
+
+@pytest.fixture
+def env(tmp_path):
+    url = os.environ.get("DRIVE_TEST_DATABASE_URL")
+    if url:
+        engine = create_engine(url)
+        Base.metadata.drop_all(engine)
+    else:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    set_storage(LocalBlobStorage(str(tmp_path / "blobs")))
+
+    def get_db():
+        db = Session()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    def get_current_user(x_test_user: str = Header(...), db=Depends(get_db)):
+        user = db.query(User).filter(User.username == x_test_user).first()
+        if not user:
+            raise HTTPException(status_code=401, detail="no user")
+        return user
+
+    app = FastAPI(docs_url=None)
+    drive.install_drive_routes(app, get_current_user, get_db)
+
+    db = Session()
+    db.add_all([
+        Organization(id=1, name="Acme", slug="acme", contact_name="A", contact_email="a@example.com"),
+        Organization(id=2, name="Globex", slug="globex", contact_name="G", contact_email="g@example.com"),
+    ])
+    db.add_all([
+        User(username="alice", phone_number="+1001", organization_id=1, is_active=True),
+        User(username="bob", phone_number="+1002", organization_id=1, is_active=True),
+        User(username="acme", phone_number="+1003", organization_id=1, is_active=True,
+             user_type="organization", organization_role="viewer"),
+        User(username="approver", phone_number="+1004", organization_id=1, is_active=True,
+             org_privileges=["approve_downloads"], organization_role="admin"),
+        User(username="wildcard", phone_number="+1005", organization_id=1, is_active=True,
+             org_privileges=["*"], organization_role="admin"),
+        User(username="mallory", phone_number="+2001", organization_id=2, is_active=True),
+        User(username="globex", phone_number="+2002", organization_id=2, is_active=True,
+             user_type="organization", organization_role="viewer"),
+        User(username="siteadmin", phone_number="+9001", organization_id=1, is_active=True, is_admin=True),
+    ])
+    db.commit()
+    client = TestClient(app)
+
+    class Env:
+        pass
+
+    e = Env()
+    e.client, e.db, e.Session = client, db, Session
+    e.as_ = lambda name: {"X-Test-User": name}
+    yield e
+    db.close()
+    if url:
+        Base.metadata.drop_all(engine)
+    engine.dispose()
+
+
+def _doc(env, user="alice", title="Plan"):
+    r = env.client.post("/docs", json={"title": title}, headers=env.as_(user))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _request(env, item_id, user="alice"):
+    r = env.client.post(f"/drive/items/{item_id}/download-requests", json={"reason": "board pack"}, headers=env.as_(user))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _session(env, doc_id, user="alice"):
+    r = env.client.post(f"/docs/{doc_id}/editor-session", headers=env.as_(user))
+    assert r.status_code == 200, r.text
+    return r.json()["access_token"]
+
+
+# ── Drive and Docs basics ────────────────────────────────────────────────────
+
+def test_document_has_stable_url_and_versions(env):
+    doc = _doc(env)
+    assert doc["url"] == f"/docs/{doc['id']}" and doc["version"] == 1
+    assert env.client.get(f"/docs/{doc['id']}", headers=env.as_("alice")).json()["title"] == "Plan"
+    r = env.client.patch(f"/docs/{doc['id']}", json={"title": "Plan v2"}, headers=env.as_("alice"))
+    assert r.json()["title"] == "Plan v2" and r.json()["id"] == doc["id"]
+    assert [d["id"] for d in env.client.get("/docs", headers=env.as_("alice")).json()["documents"]] == [doc["id"]]
+
+    token = _session(env, doc["id"])
+    r = env.client.post(f"/wopi/files/{doc['id']}/contents", params={"access_token": token}, content=b"edited",
+                        headers={"X-WOPI-Override": "PUT"})
+    assert r.status_code == 200, r.text
+    versions = env.client.get(f"/docs/{doc['id']}/versions", headers=env.as_("alice")).json()["versions"]
+    assert [v["version"] for v in versions] == [2, 1]
+    alice = env.db.query(User).filter(User.username == "alice").first()
+    assert versions[0]["created_by_id"] == alice.id and versions[0]["source"] == "editor"
+
+    r = env.client.post(f"/docs/{doc['id']}/versions/1/restore", headers=env.as_("alice"))
+    assert r.status_code == 200 and r.json()["version"] == 3
+    body = env.client.get(f"/wopi/files/{doc['id']}/contents", params={"access_token": token}).content
+    assert body[:2] == b"PK"  # the blank docx is back
+
+
+def test_folders_upload_rename_move_delete_and_sharing(env):
+    c, a = env.client, env.as_("alice")
+    folder = c.post("/drive/folders", json={"name": "Reports"}, headers=a).json()
+    sub = c.post("/drive/folders", json={"name": "Q1", "parent_id": folder["id"]}, headers=a).json()
+    up = c.post("/drive/files", files={"file": ("notes.txt", b"hello", "text/plain")},
+                data={"parent_id": sub["id"]}, headers=a)
+    assert up.status_code == 201 and up.json()["size"] == 5
+    file_id = up.json()["id"]
+
+    got = c.get(f"/drive/folders/{folder['id']}", headers=a).json()
+    assert [i["name"] for i in got["items"]] == ["Q1"]
+    assert c.get(f"/drive/items/{file_id}", headers=env.as_("bob")).status_code == 404
+
+    # Sharing the top folder gives bob access to everything inside it.
+    assert c.post(f"/drive/items/{folder['id']}/permissions", json={"username": "bob"}, headers=a).status_code == 201
+    assert c.get(f"/drive/items/{file_id}", headers=env.as_("bob")).json()["role"] == "viewer"
+    assert c.patch(f"/drive/items/{file_id}", json={"name": "x"}, headers=env.as_("bob")).status_code == 403
+
+    assert c.patch(f"/drive/items/{file_id}", json={"name": "renamed.txt"}, headers=a).json()["name"] == "renamed.txt"
+    assert c.patch(f"/drive/items/{folder['id']}", json={"parent_id": sub["id"]}, headers=a).status_code == 400
+    moved = c.patch(f"/drive/items/{file_id}", json={"parent_id": None}, headers=a).json()
+    assert moved["parent_id"] is None
+    assert c.get("/drive/items", headers=a).json()["items"][-1]["id"] == file_id
+
+    assert c.delete(f"/drive/items/{folder['id']}", headers=a).json()["count"] == 2
+    assert c.get(f"/drive/folders/{sub['id']}", headers=a).status_code == 404
+
+
+# ── Cross-organization access ────────────────────────────────────────────────
+
+def test_cross_organization_access_is_denied_everywhere(env):
+    c, m = env.client, env.as_("mallory")
+    doc = _doc(env)
+    folder = c.post("/drive/folders", json={"name": "Acme only"}, headers=env.as_("alice")).json()
+    c.patch(f"/drive/items/{doc['id']}", json={"visibility": "organization"}, headers=env.as_("alice"))
+    assert c.get(f"/docs/{doc['id']}", headers=env.as_("bob")).status_code == 200  # same org: visible
+
+    for path in (f"/drive/items/{doc['id']}", f"/docs/{doc['id']}", f"/drive/folders/{folder['id']}",
+                 f"/docs/{doc['id']}/versions", f"/drive/items/{doc['id']}/permissions"):
+        assert c.get(path, headers=m).status_code == 404, path
+    assert c.get("/drive/items", params={"parent_id": folder["id"]}, headers=m).status_code == 404
+    assert c.post(f"/docs/{doc['id']}/editor-session", headers=m).status_code == 404
+    assert c.patch(f"/docs/{doc['id']}", json={"title": "pwned"}, headers=m).status_code == 404
+    assert c.delete(f"/drive/items/{doc['id']}", headers=m).status_code == 404
+    assert c.post("/drive/folders", json={"name": "x", "parent_id": folder["id"]}, headers=m).status_code == 404
+    assert c.post(f"/drive/items/{doc['id']}/download-requests", json={"reason": "please"}, headers=m).status_code == 404
+    # Mallory's own lists never include Acme items, even organization-visible ones or by search.
+    assert c.get("/docs", headers=m).json()["documents"] == []
+    assert c.get("/drive/items", params={"view": "organization"}, headers=m).json()["items"] == []
+    assert c.get("/drive/items", params={"q": "Plan"}, headers=m).json()["items"] == []
+    # Alice cannot share into another organization.
+    assert c.post(f"/drive/items/{doc['id']}/permissions", json={"username": "mallory"},
+                  headers=env.as_("alice")).status_code == 404
+
+    # Another organization's account cannot see or decide Acme's requests.
+    req = _request(env, doc["id"])
+    g = env.as_("globex")
+    assert c.get(f"/drive/download-requests/{req['id']}", headers=g).status_code == 404
+    assert c.post(f"/drive/download-requests/{req['id']}/approve", json={}, headers=g).status_code == 404
+    assert c.get("/drive/download-requests", params={"scope": "review"}, headers=g).json()["requests"] == []
+    # Site admins are not exempt from the tenant boundary.
+    env.db.query(User).filter(User.username == "siteadmin").update({User.organization_id: 2})
+    env.db.commit()
+    assert c.get(f"/docs/{doc['id']}", headers=env.as_("siteadmin")).status_code == 404
+
+
+# ── Download approval ────────────────────────────────────────────────────────
+
+def test_no_download_or_export_without_an_approved_grant(env):
+    doc = _doc(env)
+    a = env.as_("alice")
+    assert env.client.get(f"/drive/items/{doc['id']}/content", headers=a).status_code == 403
+    assert env.client.get(f"/docs/{doc['id']}/export", headers=a).status_code == 403
+    assert env.client.get(f"/docs/{doc['id']}/export", params={"grant": "made-up"}, headers=a).status_code == 403
+    req = _request(env, doc["id"])
+    r = env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=a)
+    assert r.status_code == 403 and "pending" in r.json()["detail"]
+
+
+def test_rejected_request_cannot_get_a_grant(env):
+    doc = _doc(env)
+    req = _request(env, doc["id"])
+    r = env.client.post(f"/drive/download-requests/{req['id']}/reject", json={"note": "not needed"},
+                        headers=env.as_("approver"))
+    assert r.status_code == 200 and r.json()["status"] == "rejected"
+    assert [h["action"] for h in r.json()["history"]] == ["requested", "rejected"]
+    r = env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=env.as_("alice"))
+    assert r.status_code == 403
+    # A decided request cannot be flipped to approved afterwards.
+    assert env.client.post(f"/drive/download-requests/{req['id']}/approve", json={},
+                           headers=env.as_("acme")).status_code == 409
+
+
+def test_approved_download_is_single_use_and_pinned_to_the_approved_version(env):
+    doc = _doc(env)
+    req = _request(env, doc["id"])
+    r = env.client.post(f"/drive/download-requests/{req['id']}/approve", json={"valid_hours": 2},
+                        headers=env.as_("acme"))
+    assert r.status_code == 200 and r.json()["approved_version"] == 1
+
+    # Later edits are not covered by the approval.
+    token = _session(env, doc["id"])
+    env.client.post(f"/wopi/files/{doc['id']}/contents", params={"access_token": token}, content=b"secret v2")
+
+    # Only the requester can use the approval.
+    assert env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=env.as_("bob")).status_code == 404
+    grant = env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=env.as_("alice")).json()
+    assert env.client.get(grant["download_url"], headers=env.as_("bob")).status_code == 403
+    r = env.client.get(f"/docs/{doc['id']}/export", params={"grant": grant["grant"]}, headers=env.as_("alice"))
+    assert r.status_code == 200 and r.content[:2] == b"PK" and b"secret" not in r.content
+    assert "Plan.docx" in r.headers["content-disposition"]
+    assert env.client.get(grant["download_url"], headers=env.as_("alice")).status_code == 403  # used
+
+
+def test_expired_approval_and_expired_grant_are_refused(env):
+    doc = _doc(env)
+    req = _request(env, doc["id"])
+    env.client.post(f"/drive/download-requests/{req['id']}/approve", json={}, headers=env.as_("approver"))
+
+    grant = env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=env.as_("alice")).json()
+    row = env.db.query(DownloadGrant).one()
+    row.expires_at = now() - timedelta(seconds=1)
+    env.db.commit()
+    r = env.client.get(grant["download_url"], headers=env.as_("alice"))
+    assert r.status_code == 403 and "expired" in r.json()["detail"]
+
+    # Approval itself expired: no new grant, and status reads "expired".
+    env.db.query(DownloadRequest).update({DownloadRequest.expires_at: now() - timedelta(minutes=1)})
+    env.db.commit()
+    r = env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=env.as_("alice"))
+    assert r.status_code == 403 and "expired" in r.json()["detail"]
+    assert env.client.get(f"/drive/download-requests/{req['id']}", headers=env.as_("alice")).json()["status"] == "expired"
+
+
+def test_revoked_approval_kills_outstanding_grants(env):
+    doc = _doc(env)
+    req = _request(env, doc["id"])
+    env.client.post(f"/drive/download-requests/{req['id']}/approve", json={}, headers=env.as_("approver"))
+    grant = env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=env.as_("alice")).json()
+    assert env.client.post(f"/drive/download-requests/{req['id']}/revoke", json={},
+                           headers=env.as_("acme")).json()["status"] == "revoked"
+    assert env.client.get(grant["download_url"], headers=env.as_("alice")).status_code == 403
+
+
+def test_decoy_documents_follow_the_same_download_policy(env):
+    a = env.as_("alice")
+    up = env.client.post("/drive/files", files={"file": ("invoice.pdf", b"%PDF-decoy", "application/pdf")},
+                         data={"is_decoy": "true"}, headers=a).json()
+    assert up["is_decoy"] is True
+    assert env.client.get(f"/drive/items/{up['id']}/content", headers=a).status_code == 403
+    req = _request(env, up["id"])
+    assert env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=a).status_code == 403
+    env.client.post(f"/drive/download-requests/{req['id']}/approve", json={}, headers=env.as_("acme"))
+    grant = env.client.post(f"/drive/download-requests/{req['id']}/grant", headers=a).json()
+    r = env.client.get(f"/drive/items/{up['id']}/content", params={"grant": grant["grant"]}, headers=a)
+    assert r.status_code == 200 and r.content == b"%PDF-decoy"
+
+
+def test_only_explicit_approvers_decide(env):
+    doc = _doc(env, user="bob")
+    req = _request(env, doc["id"], user="bob")
+    c = env.client
+    for name in ("alice", "wildcard", "siteadmin"):
+        assert c.post(f"/drive/download-requests/{req['id']}/approve", json={}, headers=env.as_(name)).status_code in (403, 404), name
+    assert c.get("/drive/download-requests", params={"scope": "review"}, headers=env.as_("wildcard")).status_code == 403
+    review = c.get("/drive/download-requests", params={"scope": "review"}, headers=env.as_("approver")).json()
+    assert [r["id"] for r in review["requests"]] == [req["id"]]
+
+    # An approver cannot approve their own request; the organization account can.
+    own_doc = _doc(env, user="approver")
+    own = _request(env, own_doc["id"], user="approver")
+    assert c.post(f"/drive/download-requests/{own['id']}/approve", json={}, headers=env.as_("approver")).status_code == 403
+    assert c.post(f"/drive/download-requests/{own['id']}/approve", json={}, headers=env.as_("acme")).status_code == 200
+
+
+def test_approve_downloads_privilege_must_be_granted_by_name():
+    class U:
+        is_admin = False
+        user_type = "mobile"
+
+    star, named = U(), U()
+    star.org_privileges = ["*"]
+    named.org_privileges = ["approve_downloads"]
+    assert "broadcast" in org_privilege_set(star) and not has_org_privilege(star, "approve_downloads")
+    assert has_org_privilege(named, "approve_downloads")
+
+
+# ── WOPI ─────────────────────────────────────────────────────────────────────
+
+def test_wopi_token_for_one_document_cannot_open_another(env):
+    doc_a = _doc(env, title="A")
+    doc_b = _doc(env, title="B")
+    token_a = _session(env, doc_a["id"])
+    c = env.client
+    assert c.get(f"/wopi/files/{doc_a['id']}", params={"access_token": token_a}).status_code == 200
+    for method, path in (("get", f"/wopi/files/{doc_b['id']}"), ("get", f"/wopi/files/{doc_b['id']}/contents"),
+                         ("post", f"/wopi/files/{doc_b['id']}/contents")):
+        r = getattr(c, method)(path, params={"access_token": token_a}, **({"content": b"x"} if method == "post" else {}))
+        assert r.status_code == 401, path
+    assert c.get(f"/wopi/files/{doc_a['id']}", params={"access_token": "guess"}).status_code == 401
+    assert c.get(f"/wopi/files/{doc_a['id']}").status_code == 401
+
+    # Bob's token for a document he can view is read-only and bound to bob.
+    c.post(f"/drive/items/{doc_b['id']}/permissions", json={"username": "bob"}, headers=env.as_("alice"))
+    token_bob = _session(env, doc_b["id"], user="bob")
+    info = c.get(f"/wopi/files/{doc_b['id']}", params={"access_token": token_bob}).json()
+    bob = env.db.query(User).filter(User.username == "bob").first()
+    assert info["UserId"] == str(bob.id) and info["UserCanWrite"] is False and info["DisableExport"] is True
+    assert c.post(f"/wopi/files/{doc_b['id']}/contents", params={"access_token": token_bob}, content=b"x").status_code == 401
+    assert c.post(f"/wopi/files/{doc_a['id']}/contents", params={"access_token": token_bob}, content=b"x").status_code == 401
+
+    # Access is re-checked on every call: unsharing kills bob's token at once.
+    c.delete(f"/drive/items/{doc_b['id']}/permissions/{bob.id}", headers=env.as_("alice"))
+    assert c.get(f"/wopi/files/{doc_b['id']}", params={"access_token": token_bob}).status_code == 401
+
+
+def test_wopi_locks_and_stale_saves(env):
+    doc = _doc(env)
+    token = _session(env, doc["id"])
+    c, url = env.client, f"/wopi/files/{doc['id']}"
+    p = {"access_token": token}
+    assert c.post(url, params=p, headers={"X-WOPI-Override": "LOCK", "X-WOPI-Lock": "L1"}).status_code == 200
+    assert c.post(url, params=p, headers={"X-WOPI-Override": "GET_LOCK"}).headers["X-WOPI-Lock"] == "L1"
+    r = c.post(url, params=p, headers={"X-WOPI-Override": "LOCK", "X-WOPI-Lock": "L2"})
+    assert r.status_code == 409 and r.headers["X-WOPI-Lock"] == "L1"
+    r = c.post(url + "/contents", params=p, content=b"v2", headers={"X-WOPI-Override": "PUT", "X-WOPI-Lock": "L2"})
+    assert r.status_code == 409
+    r = c.post(url + "/contents", params=p, content=b"v2", headers={"X-WOPI-Override": "PUT", "X-WOPI-Lock": "L1"})
+    assert r.status_code == 200 and r.headers["X-WOPI-ItemVersion"] == "2"
+    assert c.post(url, params=p, headers={"X-WOPI-Override": "UNLOCK", "X-WOPI-Lock": "L1"}).status_code == 200
+
+    # A save based on an older copy is refused instead of overwriting.
+    r = c.post(url + "/contents", params=p, content=b"stale",
+               headers={"X-WOPI-Override": "PUT", "X-COOL-WOPI-Timestamp": "2000-01-01T00:00:00Z"})
+    assert r.status_code == 409 and r.json()["COOLStatusCode"] == 1010
+    current = c.get(url, params=p).json()["LastModifiedTime"]
+    r = c.post(url + "/contents", params=p, content=b"fresh",
+               headers={"X-WOPI-Override": "PUT", "X-COOL-WOPI-Timestamp": current})
+    assert r.status_code == 200
+    assert env.db.query(DocumentVersion).filter(DocumentVersion.item_id == doc["id"]).count() == 3
+
+
+def test_expired_or_revoked_editor_tokens_are_refused(env):
+    from drive.models import EditorToken
+
+    doc = _doc(env)
+    token = _session(env, doc["id"])
+    env.db.query(EditorToken).update({EditorToken.expires_at: now() - timedelta(seconds=1)})
+    env.db.commit()
+    assert env.client.get(f"/wopi/files/{doc['id']}", params={"access_token": token}).status_code == 401
+
+    token = _session(env, doc["id"])
+    env.client.delete(f"/drive/items/{doc['id']}", headers=env.as_("alice"))
+    assert env.client.get(f"/wopi/files/{doc['id']}", params={"access_token": token}).status_code == 401
+    assert env.db.query(DriveItem).filter(DriveItem.id == doc["id"]).one().deleted_at is not None
+
+
+def test_backend_mounts_drive_package():
+    import fastapi_mobile_backend_postgresql as backend
+
+    paths = {getattr(r, "path", "") for r in backend.app.routes}
+    assert {"/drive/items/{item_id}", "/drive/folders/{folder_id}", "/docs", "/docs/{doc_id}",
+            "/wopi/files/{file_id}", "/drive/downloads/{grant}"} <= paths
+    assert "/admin/drive/folders" in paths  # the superadmin archive is untouched
+
+
+def test_blank_document_needs_no_body(env):
+    r = env.client.post("/docs", headers=env.as_("alice"))
+    assert r.status_code == 201 and r.json()["title"] == "Untitled document"
+    # Members without an organization have no Drive.
+    env.db.add(User(username="loner", phone_number="+3001", is_active=True))
+    env.db.commit()
+    assert env.client.post("/docs", headers=env.as_("loner")).status_code == 403

@@ -4,6 +4,7 @@ __pycache__
 new_env*/.venv
 media_uploads/
 media_uploads/*
+drive_storage/
 .env
 *.log
 .DS_Store
