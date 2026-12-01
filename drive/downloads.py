@@ -36,7 +36,7 @@ from sqlalchemy.orm import Session
 from database_models import User
 from org_privileges import is_org_account
 
-from .content import DOCX_MIME, aware, iso, now
+from .content import DOCX_MIME, aware, iso, now, people_by_id
 from .models import DownloadGrant, DownloadRequest, DriveItem
 from .permissions import effective_role, is_download_approver, require_item, require_org_member
 from .storage import StorageError, get_storage
@@ -69,11 +69,17 @@ def effective_status(req: DownloadRequest) -> str:
     return req.status
 
 
-def request_dict(req: DownloadRequest, item: Optional[DriveItem] = None) -> dict:
+def request_dict(req: DownloadRequest, item: Optional[DriveItem] = None, people: Optional[dict] = None) -> dict:
+    people = people or {}
     return {
         "id": req.id,
         "item_id": req.item_id,
         "item_name": item.name if item else req.approved_name,
+        "item_kind": item.kind if item else None,
+        "item_mime_type": item.mime_type if item else req.approved_mime_type,
+        "item_size": int(item.size_bytes or 0) if item else None,
+        "requester": people.get(int(req.requester_id)),
+        "approver": people.get(int(req.approver_id)) if req.approver_id is not None else None,
         "organization_id": req.organization_id,
         "requester_id": req.requester_id,
         "reason": req.reason,
@@ -86,6 +92,18 @@ def request_dict(req: DownloadRequest, item: Optional[DriveItem] = None) -> dict
         "created_at": iso(req.created_at),
         "history": req.history or [],
     }
+
+
+def present_requests(db: Session, reqs) -> list:
+    """request_dicts with item and people names batch-loaded."""
+    reqs = list(reqs)
+    items = {i.id: i for i in db.query(DriveItem).filter(DriveItem.id.in_({r.item_id for r in reqs})).all()} if reqs else {}
+    people = people_by_id(db, [r.requester_id for r in reqs] + [r.approver_id for r in reqs])
+    return [request_dict(r, items.get(r.item_id), people) for r in reqs]
+
+
+def _one(db: Session, req: DownloadRequest) -> dict:
+    return present_requests(db, [req])[0]
 
 
 def _load_request(db: Session, request_id: str, for_update: bool = False) -> DownloadRequest:
@@ -179,7 +197,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
             DownloadRequest.item_id == item.id, DownloadRequest.requester_id == int(current_user.id),
             DownloadRequest.status == "pending").first()
         if existing:
-            return request_dict(existing, item)
+            return _one(db, existing)
         req = DownloadRequest(organization_id=item.organization_id, requester_id=int(current_user.id),
                               item_id=item.id, reason=payload.reason.strip(), status="pending",
                               history=[], created_at=now(), updated_at=now())
@@ -190,7 +208,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
         _audit(db, current_user, "drive_download_requested", f"Requested download of {item.id} ({req.id})")
         await _notify(_approver_ids(db, item.organization_id),
                       {"type": "drive_download_requested", "data": {"request_id": req.id, "item_id": item.id}})
-        return request_dict(req, item)
+        return _one(db, req)
 
     @router.get("/drive/download-requests")
     async def list_requests(
@@ -210,7 +228,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
         if status and status != "expired":
             q = q.filter(DownloadRequest.status == status)
         rows = q.order_by(DownloadRequest.created_at.desc()).limit(limit if not status else 2000).all()
-        out = [request_dict(r) for r in rows]
+        out = present_requests(db, rows)
         if status:
             out = [r for r in out if r["status"] == status]
         return {"requests": out[:limit]}
@@ -218,7 +236,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
     @router.get("/drive/download-requests/{request_id}")
     async def get_request(request_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
         req = _require_visible_request(db, current_user, request_id)
-        return request_dict(req, db.query(DriveItem).filter(DriveItem.id == req.item_id).first())
+        return _one(db, req)
 
     @router.post("/drive/download-requests/{request_id}/approve")
     async def approve(request_id: str, payload: Decision, current_user: User = Depends(get_current_user),
@@ -246,7 +264,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
         db.commit()
         _audit(db, current_user, "drive_download_approved", f"Approved download request {req.id}")
         await _notify([req.requester_id], {"type": "drive_download_decided", "data": {"request_id": req.id, "status": "approved"}})
-        return request_dict(req, item)
+        return _one(db, req)
 
     @router.post("/drive/download-requests/{request_id}/reject")
     async def reject(request_id: str, payload: Decision, current_user: User = Depends(get_current_user),
@@ -262,7 +280,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
         db.commit()
         _audit(db, current_user, "drive_download_rejected", f"Rejected download request {req.id}")
         await _notify([req.requester_id], {"type": "drive_download_decided", "data": {"request_id": req.id, "status": "rejected"}})
-        return request_dict(req)
+        return _one(db, req)
 
     @router.post("/drive/download-requests/{request_id}/revoke")
     async def revoke(request_id: str, payload: Decision, current_user: User = Depends(get_current_user),
@@ -276,7 +294,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
             {DownloadGrant.expires_at: now()}, synchronize_session=False)
         db.commit()
         _audit(db, current_user, "drive_download_revoked", f"Revoked download request {req.id}")
-        return request_dict(req)
+        return _one(db, req)
 
     @router.post("/drive/download-requests/{request_id}/cancel")
     async def cancel(request_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -288,7 +306,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
         req.status = "cancelled"
         _log(req, int(current_user.id), "cancelled")
         db.commit()
-        return request_dict(req)
+        return _one(db, req)
 
     @router.post("/drive/download-requests/{request_id}/grant", status_code=201)
     async def issue_grant(request_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):

@@ -10,7 +10,13 @@ Flow
      user is still active and still has access to the item. Writes also need
      editor access now, not just when the token was issued.
 
-Endpoints
+App endpoints (bearer auth)
+  POST /docs/{id}/editor-session          edit a document (read-only for viewers)
+  POST /drive/items/{id}/viewer-session   read-only preview of any file or document
+                                          (PDF, spreadsheets, slides, images... whatever
+                                          the editor's discovery lists a view action for)
+
+WOPI endpoints (access_token)
   GET  /wopi/files/{id}            CheckFileInfo
   GET  /wopi/files/{id}/contents   GetFile
   POST /wopi/files/{id}/contents   PutFile (X-WOPI-Override: PUT)
@@ -37,6 +43,7 @@ else are refused and the token cannot be used to pull the file directly.
 
 import hashlib
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -62,7 +69,7 @@ logger = logging.getLogger(__name__)
 TOKEN_TTL_SECONDS = int(os.environ.get("DRIVE_EDITOR_TOKEN_TTL_SECONDS", "1800"))
 LOCK_SECONDS = 30 * 60
 MAX_DOC_BYTES = int(float(os.environ.get("DRIVE_MAX_DOCUMENT_MB", "100")) * 1024 * 1024)
-_discovery_cache = {"at": 0.0, "url": None}
+_discovery_cache = {"at": 0.0, "actions": None}
 
 
 def hash_token(token: str) -> str:
@@ -86,13 +93,15 @@ def _allowed_clients():
     return {ip.strip() for ip in raw.split(",") if ip.strip()} if raw else None
 
 
-async def _editor_action_url() -> Optional[str]:
-    """The editor's DOCX edit URL from WOPI discovery (COLLABORA_URL), cached."""
+async def _discovery_actions() -> Optional[dict]:
+    """WOPI discovery from the editor (COLLABORA_URL), cached for 10 minutes:
+    {extension: {action name: urlsrc}}. None when no editor is configured or
+    it cannot be reached."""
     base = os.environ.get("COLLABORA_URL", "").strip().rstrip("/")
     if not base:
         return None
-    if _discovery_cache["url"] and time.time() - _discovery_cache["at"] < 600:
-        return _discovery_cache["url"]
+    if _discovery_cache["actions"] is not None and time.time() - _discovery_cache["at"] < 600:
+        return _discovery_cache["actions"]
     try:
         async with httpx.AsyncClient(timeout=5) as client:
             resp = await client.get(base + "/hosting/discovery")
@@ -100,17 +109,42 @@ async def _editor_action_url() -> Optional[str]:
     except Exception as exc:
         logger.warning("WOPI discovery failed: %s", exc)
         return None
+    actions: dict = {}
+    public = os.environ.get("COLLABORA_PUBLIC_URL", "").strip().rstrip("/")
     for tag in re.findall(r"<action\b[^>]*>", resp.text):
-        if re.search(r'\bname="edit"', tag) and re.search(r'\bext="docx"', tag):
-            m = re.search(r'\burlsrc="([^"]+)"', tag)
-            if m:
-                url = m.group(1).replace("&amp;", "&")
-                public = os.environ.get("COLLABORA_PUBLIC_URL", "").strip().rstrip("/")
-                if public:
-                    parsed, pub = urlparse(url), urlparse(public)
-                    url = urlunparse(parsed._replace(scheme=pub.scheme, netloc=pub.netloc))
-                _discovery_cache.update(at=time.time(), url=url)
-                return url
+        name, ext, src = (re.search(rf'\b{attr}="([^"]*)"', tag) for attr in ("name", "ext", "urlsrc"))
+        if not (name and ext and src) or not ext.group(1):
+            continue
+        url = src.group(1).replace("&amp;", "&")
+        if public:
+            parsed, pub = urlparse(url), urlparse(public)
+            url = urlunparse(parsed._replace(scheme=pub.scheme, netloc=pub.netloc))
+        actions.setdefault(ext.group(1).lower(), {})[name.group(1)] = url
+    _discovery_cache.update(at=time.time(), actions=actions)
+    return actions
+
+
+def file_extension(item: DriveItem) -> str:
+    if item.kind == "document":
+        return "docx"
+    ext = os.path.splitext(item.name or "")[1].lstrip(".").lower()
+    if not ext and item.mime_type:
+        ext = (mimetypes.guess_extension(item.mime_type) or "").lstrip(".")
+    return ext
+
+
+def base_file_name(item: DriveItem) -> str:
+    ext = file_extension(item)
+    name = item.name or "file"
+    return name if not ext or name.lower().endswith("." + ext) else f"{name}.{ext}"
+
+
+def pick_action(actions: dict, item: DriveItem, write: bool) -> Optional[str]:
+    by_name = actions.get(file_extension(item)) or {}
+    order = ("edit", "view") if write else ("view", "edit", "embedview")
+    for name in order:
+        if name in by_name:
+            return by_name[name]
     return None
 
 
@@ -136,7 +170,9 @@ class _Auth:
 
     @property
     def can_write(self) -> bool:
-        return bool(self.token.can_write) and ROLE_RANK[self.role] >= ROLE_RANK["editor"]
+        # Only documents are editable; other files open read-only (preview).
+        return (bool(self.token.can_write) and self.item.kind == "document"
+                and ROLE_RANK[self.role] >= ROLE_RANK["editor"])
 
 
 def authenticate(db: Session, request: Request, file_id: str, for_update: bool = False):
@@ -161,7 +197,7 @@ def authenticate(db: Session, request: Request, file_id: str, for_update: bool =
         q = q.with_for_update()
     item = q.first()
     user = db.query(User).filter(User.id == row.user_id).first()
-    if item is None or item.kind != "document":
+    if item is None or item.kind not in ("document", "file"):
         return _wopi_error(404, "File not found")
     role = effective_role(db, user, item)  # re-checked on every request
     if role is None:
@@ -172,23 +208,25 @@ def authenticate(db: Session, request: Request, file_id: str, for_update: bool =
 def build_router(get_current_user, get_db, audit=None) -> APIRouter:
     router = APIRouter()
 
-    @router.post("/docs/{doc_id}/editor-session")
-    async def editor_session(doc_id: str, request: Request, current_user: User = Depends(get_current_user),
-                             db: Session = Depends(get_db)):
-        item, role = require_item(db, current_user, doc_id, kinds=("document",))
-        can_write = ROLE_RANK[role] >= ROLE_RANK["editor"]
-        token, expires = issue_editor_token(db, current_user, item, can_write)
+    async def _open_session(item: DriveItem, role: str, request: Request, current_user, db: Session, write: bool):
+        actions = await _discovery_actions()
+        action = pick_action(actions, item, write) if actions is not None else None
+        if actions is not None and action is None:
+            raise HTTPException(status_code=415, detail="This file type cannot be opened in Dilarion")
+        token, expires = issue_editor_token(db, current_user, item, write)
         base = os.environ.get("DRIVE_WOPI_BASE_URL", "").strip().rstrip("/") or str(request.base_url).rstrip("/")
         wopi_src = f"{base}/wopi/files/{item.id}"
-        action = await _editor_action_url()
         editor_url = None
         if action:
             parsed = urlparse(action)
-            query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)] + [("WOPISrc", wopi_src)]
+            # Discovery urlsrc ends with placeholders like <ui=UI_LLCC&>; drop them.
+            query = [(k, v) for k, v in parse_qsl(re.sub(r"<[^>]*>", "", parsed.query), keep_blank_values=True)]
+            query.append(("WOPISrc", wopi_src))
             editor_url = urlunparse(parsed._replace(query=urlencode(query, quote_via=quote)))
         if audit:
             try:
-                audit(db, int(current_user.id), "doc_editor_session", f"Editor session for {item.id} ({'edit' if can_write else 'view'})")
+                audit(db, int(current_user.id), "doc_editor_session",
+                      f"{'Edit' if write else 'View'} session for {item.id}")
             except Exception:
                 pass
         return {
@@ -199,8 +237,24 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
             "wopi_src": wopi_src,
             "editor_url": editor_url,
             "editor_available": editor_url is not None,
-            "can_write": can_write,
+            "can_write": write,
         }
+
+    @router.post("/docs/{doc_id}/editor-session")
+    async def editor_session(doc_id: str, request: Request, current_user: User = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+        """Open a document in the editor (read-only for viewers)."""
+        item, role = require_item(db, current_user, doc_id, kinds=("document",))
+        return await _open_session(item, role, request, current_user, db, ROLE_RANK[role] >= ROLE_RANK["editor"])
+
+    @router.post("/drive/items/{item_id}/viewer-session")
+    async def viewer_session(item_id: str, request: Request, current_user: User = Depends(get_current_user),
+                             db: Session = Depends(get_db)):
+        """Preview any file or document read-only inside the editor. The bytes go
+        to the editor server over WOPI, not to the browser, so this is not a
+        download and needs no approval. 415 when the editor cannot show the type."""
+        item, role = require_item(db, current_user, item_id, kinds=("document", "file"))
+        return await _open_session(item, role, request, current_user, db, False)
 
     @router.get("/wopi/files/{file_id}")
     async def check_file_info(file_id: str, request: Request, db: Session = Depends(get_db)):
@@ -209,7 +263,7 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
             return auth
         item, user = auth.item, auth.user
         return {
-            "BaseFileName": f"{item.name}.docx",
+            "BaseFileName": base_file_name(item),
             "OwnerId": str(item.owner_id),
             "Size": int(item.size_bytes or 0),
             "UserId": str(user.id),

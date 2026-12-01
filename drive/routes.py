@@ -1,7 +1,8 @@
 """Drive and Docs HTTP API (everything except WOPI and downloads).
 
 Drive
-  GET    /drive/items                     list a folder, or a root view (mine / shared / organization), or search
+  GET    /drive/me                        organization, and whether this user approves downloads
+  GET    /drive/items                     list a folder, or a root view (mine / shared / organization / recent), or search
   GET    /drive/items/{id}                metadata (stable link)
   GET    /drive/folders/{id}              folder, breadcrumbs and children (stable link)
   POST   /drive/folders                   create a folder
@@ -32,14 +33,15 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from database_models import User
+from database_models import Organization, User
+from org_privileges import is_org_account
 
 from .content import (
-    DOCX_MIME, aware, blank_docx, clean_name, iso, now, present, write_content,
+    DOCX_MIME, aware, blank_docx, clean_name, iso, now, person, present, write_content,
 )
-from .models import DocumentVersion, DriveItem, DriveItemPermission, EditorToken, new_id
+from .models import DocumentVersion, DownloadRequest, DriveItem, DriveItemPermission, EditorToken, new_id
 from .permissions import (
-    ROLE_RANK, ancestors, effective_role, require_item, require_org_member, same_tenant,
+    ROLE_RANK, ancestors, effective_role, is_download_approver, require_item, require_org_member, same_tenant,
     user_is_usable,
 )
 from .storage import get_storage
@@ -141,7 +143,8 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
     @router.get("/drive/items")
     async def list_items(
         parent_id: Optional[str] = Query(None, description="Folder to list; omit for a root view"),
-        view: Literal["mine", "shared", "organization"] = Query("mine"),
+        view: Literal["mine", "shared", "organization", "recent"] = Query(
+            "mine", description="mine: your top level; shared: shared with you; organization: visible to everyone; recent: files and documents you can open, newest first"),
         q: Optional[str] = Query(None, max_length=100, description="Search names across what you can see"),
         limit: int = Query(200, ge=1, le=500),
         offset: int = Query(0, ge=0),
@@ -167,10 +170,33 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
         elif view == "shared":
             shared_ids = db.query(DriveItemPermission.item_id).filter(DriveItemPermission.user_id == uid)
             rows = base.filter(DriveItem.id.in_(shared_ids), DriveItem.owner_id != uid)
+        elif view == "recent":
+            rows = base.filter(DriveItem.kind != "folder").order_by(DriveItem.updated_at.desc()).limit(SCAN_LIMIT).all()
+            items = _visible(db, current_user, rows)
+            return {"view": view, "items": items[offset:offset + limit], "count": len(items)}
         else:
             rows = base.filter(DriveItem.visibility == "organization")
         rows = rows.order_by(DriveItem.kind != "folder", DriveItem.name).offset(offset).limit(limit).all()
         return {"view": view, "items": _visible(db, current_user, rows)}
+
+    @router.get("/drive/me")
+    async def drive_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+        """What the Drive UI should offer this user."""
+        org_id = getattr(current_user, "organization_id", None)
+        org = db.query(Organization).filter(Organization.id == org_id).first() if org_id else None
+        approver = bool(org_id) and is_download_approver(current_user, org_id)
+        pending = 0
+        if approver:
+            pending = db.query(DownloadRequest).filter(DownloadRequest.organization_id == org_id,
+                                                       DownloadRequest.status == "pending").count()
+        return {
+            "user": person(current_user),
+            "organization": {"id": org.id, "name": org.name} if org else None,
+            "has_drive": org is not None,
+            "is_org_account": is_org_account(current_user),
+            "can_approve_downloads": approver,
+            "pending_download_reviews": pending,
+        }
 
     @router.get("/drive/items/{item_id}")
     async def get_item(item_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):

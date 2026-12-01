@@ -403,3 +403,88 @@ def test_blank_document_needs_no_body(env):
     env.db.add(User(username="loner", phone_number="+3001", is_active=True))
     env.db.commit()
     assert env.client.post("/docs", headers=env.as_("loner")).status_code == 403
+
+
+# ── What the Drive frontend needs ────────────────────────────────────────────
+
+def test_names_counts_recent_and_decoy_flag_visibility(env):
+    c, a = env.client, env.as_("alice")
+    folder = c.post("/drive/folders", json={"name": "Board"}, headers=a).json()
+    c.post("/drive/files", files={"file": ("a.txt", b"12345", "text/plain")}, data={"parent_id": folder["id"]}, headers=a)
+    decoy = c.post("/drive/files", files={"file": ("b.pdf", b"%PDF", "application/pdf")},
+                   data={"parent_id": folder["id"], "is_decoy": "true"}, headers=a).json()
+    doc = _doc(env)
+
+    root = c.get("/drive/items", headers=a).json()["items"]
+    card = next(i for i in root if i["id"] == folder["id"])
+    assert card["item_count"] == 2 and card["total_size"] == 9
+    assert card["owner"]["username"] == "alice" and card["updated_by"]["username"] == "alice"
+
+    recent = c.get("/drive/items", params={"view": "recent"}, headers=a).json()["items"]
+    assert recent[0]["id"] == doc["id"] and {i["kind"] for i in recent} == {"file", "document"}
+
+    # Only the owner learns an item is a decoy.
+    c.post(f"/drive/items/{folder['id']}/permissions", json={"username": "bob"}, headers=a)
+    assert c.get(f"/drive/items/{decoy['id']}", headers=a).json()["is_decoy"] is True
+    assert "is_decoy" not in c.get(f"/drive/items/{decoy['id']}", headers=env.as_("bob")).json()
+    assert all("is_decoy" not in i for i in c.get("/drive/items", params={"view": "recent"}, headers=env.as_("bob")).json()["items"])
+
+
+def test_drive_me_reports_approver_status(env):
+    me = env.client.get("/drive/me", headers=env.as_("alice")).json()
+    assert me["organization"]["name"] == "Acme" and me["can_approve_downloads"] is False
+    doc = _doc(env)
+    _request(env, doc["id"])
+    for name, can in (("approver", True), ("acme", True), ("wildcard", False), ("siteadmin", False), ("globex", True)):
+        me = env.client.get("/drive/me", headers=env.as_(name)).json()
+        assert me["can_approve_downloads"] is can, name
+    assert env.client.get("/drive/me", headers=env.as_("approver")).json()["pending_download_reviews"] == 1
+    assert env.client.get("/drive/me", headers=env.as_("globex")).json()["pending_download_reviews"] == 0
+
+
+def test_review_list_names_requester_and_item(env):
+    doc = _doc(env, title="Budget")
+    _request(env, doc["id"])
+    row = env.client.get("/drive/download-requests", params={"scope": "review"}, headers=env.as_("approver")).json()["requests"][0]
+    assert row["item_name"] == "Budget" and row["requester"]["username"] == "alice" and row["approver"] is None
+    r = env.client.post(f"/drive/download-requests/{row['id']}/approve", json={}, headers=env.as_("approver")).json()
+    assert r["approver"]["username"] == "approver"
+
+
+def test_viewer_session_previews_files_read_only(env, monkeypatch):
+    import drive.wopi as wopi
+
+    c, a = env.client, env.as_("alice")
+    pdf = c.post("/drive/files", files={"file": ("invoice.pdf", b"%PDF-1.4 body", "application/pdf")}, headers=a).json()
+    odd = c.post("/drive/files", files={"file": ("data.xyz", b"??", "application/octet-stream")}, headers=a).json()
+
+    # No editor configured: still a token, but no editor URL.
+    s = c.post(f"/drive/items/{pdf['id']}/viewer-session", headers=a).json()
+    assert s["can_write"] is False and s["editor_url"] is None
+
+    async def fake_actions():
+        return {"pdf": {"view": "https://office.example/browser/abc/cool.html?<ui=UI_LLCC&>"},
+                "docx": {"edit": "https://office.example/browser/abc/cool.html?", "view": "https://office.example/v?"}}
+
+    monkeypatch.setattr(wopi, "_discovery_actions", fake_actions)
+    s = c.post(f"/drive/items/{pdf['id']}/viewer-session", headers=a).json()
+    assert s["editor_url"].startswith("https://office.example/browser/abc/cool.html?WOPISrc=")
+    assert "%3Cui" not in s["editor_url"] and pdf["id"] in s["editor_url"]
+    assert c.post(f"/drive/items/{odd['id']}/viewer-session", headers=a).status_code == 415
+    doc = _doc(env)
+    assert c.post(f"/docs/{doc['id']}/editor-session", headers=a).json()["editor_url"].startswith("https://office.example/browser/")
+    assert c.post(f"/drive/items/{doc['id']}/viewer-session", headers=a).json()["editor_url"].startswith("https://office.example/v")
+
+    token = s["access_token"]
+    info = c.get(f"/wopi/files/{pdf['id']}", params={"access_token": token}).json()
+    assert info["BaseFileName"] == "invoice.pdf" and info["UserCanWrite"] is False and info["DisableExport"] is True
+    assert c.get(f"/wopi/files/{pdf['id']}/contents", params={"access_token": token}).content == b"%PDF-1.4 body"
+    assert c.post(f"/wopi/files/{pdf['id']}/contents", params={"access_token": token}, content=b"x").status_code == 401
+    # A document opened through the viewer cannot be saved either, even by its owner.
+    vt = c.post(f"/drive/items/{doc['id']}/viewer-session", headers=a).json()["access_token"]
+    assert c.post(f"/wopi/files/{doc['id']}/contents", params={"access_token": vt}, content=b"x").status_code == 401
+    # Other organizations and other files stay out of reach.
+    assert c.post(f"/drive/items/{pdf['id']}/viewer-session", headers=env.as_("mallory")).status_code == 404
+    assert c.get(f"/wopi/files/{odd['id']}", params={"access_token": token}).status_code == 401
+    folder = c.post("/drive/folders", json={"name": "F"}, headers=a).json()
+    assert c.post(f"/drive/items/{folder['id']}/viewer-session", headers=a).status_code == 404
