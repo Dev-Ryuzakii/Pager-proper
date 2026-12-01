@@ -38,7 +38,7 @@ from org_privileges import is_org_account
 
 from .content import DOCX_MIME, aware, iso, now, people_by_id
 from .models import DownloadGrant, DownloadRequest, DriveItem
-from .permissions import effective_role, is_download_approver, require_item, require_org_member
+from .permissions import effective_role, is_download_approver, is_site_admin, require_item, require_org_member, same_tenant
 from .storage import StorageError, get_storage
 
 GRANT_SECONDS = int(os.environ.get("DRIVE_DOWNLOAD_GRANT_SECONDS", "300"))
@@ -244,7 +244,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
         req = _require_approver(db, current_user, request_id)
         if req.status != "pending":
             raise HTTPException(status_code=409, detail=f"Request is already {effective_status(req)}")
-        if int(req.requester_id) == int(current_user.id) and not is_org_account(current_user):
+        if int(req.requester_id) == int(current_user.id) and not (is_org_account(current_user) or is_site_admin(current_user)):
             raise HTTPException(status_code=403, detail="You cannot approve your own download request")
         item = db.query(DriveItem).filter(DriveItem.id == req.item_id).first()
         if item is None or item.deleted_at is not None or not item.storage_key:
@@ -311,7 +311,7 @@ def build_router(get_current_user, get_db, audit=None, notify=None) -> APIRouter
     @router.post("/drive/download-requests/{request_id}/grant", status_code=201)
     async def issue_grant(request_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
         req = _load_request(db, request_id, for_update=True)
-        if int(req.requester_id) != int(current_user.id) or getattr(current_user, "organization_id", None) != req.organization_id:
+        if int(req.requester_id) != int(current_user.id) or not same_tenant(current_user, req.organization_id):
             raise HTTPException(status_code=404, detail="Download request not found")
         status = effective_status(req)
         if status != "approved":

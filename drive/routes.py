@@ -41,7 +41,8 @@ from .content import (
 )
 from .models import DocumentVersion, DownloadRequest, DriveItem, DriveItemPermission, EditorToken, new_id
 from .permissions import (
-    ROLE_RANK, ancestors, effective_role, is_download_approver, require_item, require_org_member, same_tenant,
+    ROLE_RANK, ancestors, drive_org_id, effective_role, is_download_approver, is_site_admin, require_item,
+    require_org_member, same_tenant,
     user_is_usable,
 )
 from .storage import get_storage
@@ -99,7 +100,7 @@ def _one(db: Session, item: DriveItem, role: Optional[str]) -> dict:
 def _new_item(user, kind: str, name: str, parent: Optional[DriveItem], mime: Optional[str]) -> DriveItem:
     ts = now()
     return DriveItem(
-        id=new_id(), organization_id=int(user.organization_id), owner_id=int(user.id),
+        id=new_id(), organization_id=int(parent.organization_id if parent else drive_org_id(user)), owner_id=int(user.id),
         parent_id=parent.id if parent else None, kind=kind, name=name, mime_type=mime,
         size_bytes=0, created_by_id=int(user.id), updated_by_id=int(user.id),
         created_at=ts, updated_at=ts, visibility="private", current_version=0,
@@ -143,8 +144,8 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
     @router.get("/drive/items")
     async def list_items(
         parent_id: Optional[str] = Query(None, description="Folder to list; omit for a root view"),
-        view: Literal["mine", "shared", "organization", "recent"] = Query(
-            "mine", description="mine: your top level; shared: shared with you; organization: visible to everyone; recent: files and documents you can open, newest first"),
+        view: Literal["mine", "shared", "organization", "recent", "all"] = Query(
+            "mine", description="mine: your top level; shared: shared with you; organization: visible to everyone; recent: files and documents you can open, newest first; all: every top-level item (organization account and platform admins only)"),
         q: Optional[str] = Query(None, max_length=100, description="Search names across what you can see"),
         limit: int = Query(200, ge=1, le=500),
         offset: int = Query(0, ge=0),
@@ -170,6 +171,10 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
         elif view == "shared":
             shared_ids = db.query(DriveItemPermission.item_id).filter(DriveItemPermission.user_id == uid)
             rows = base.filter(DriveItem.id.in_(shared_ids), DriveItem.owner_id != uid)
+        elif view == "all":
+            if not (is_org_account(current_user) or is_site_admin(current_user)):
+                raise HTTPException(status_code=403, detail="Only the organization account and platform admins can list everything")
+            rows = base.filter(DriveItem.parent_id.is_(None))
         elif view == "recent":
             rows = base.filter(DriveItem.kind != "folder").order_by(DriveItem.updated_at.desc()).limit(SCAN_LIMIT).all()
             items = _visible(db, current_user, rows)
@@ -181,22 +186,29 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
 
     @router.get("/drive/me")
     async def drive_me(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-        """What the Drive UI should offer this user."""
-        org_id = getattr(current_user, "organization_id", None)
+        """What the Drive UI should offer this user. Platform admins also get the
+        list of organizations; the one they picked comes back as `organization`."""
+        admin = is_site_admin(current_user)
+        org_id = drive_org_id(current_user)
         org = db.query(Organization).filter(Organization.id == org_id).first() if org_id else None
-        approver = bool(org_id) and is_download_approver(current_user, org_id)
+        approver = bool(org) and is_download_approver(current_user, org.id)
         pending = 0
         if approver:
-            pending = db.query(DownloadRequest).filter(DownloadRequest.organization_id == org_id,
+            pending = db.query(DownloadRequest).filter(DownloadRequest.organization_id == org.id,
                                                        DownloadRequest.status == "pending").count()
-        return {
+        out = {
             "user": person(current_user),
             "organization": {"id": org.id, "name": org.name} if org else None,
-            "has_drive": org is not None,
+            "has_drive": org is not None or admin,
             "is_org_account": is_org_account(current_user),
+            "is_site_admin": admin,
             "can_approve_downloads": approver,
             "pending_download_reviews": pending,
         }
+        if admin:
+            out["organizations"] = [{"id": o.id, "name": o.name} for o in
+                                    db.query(Organization).order_by(Organization.name).all()]
+        return out
 
     @router.get("/drive/items/{item_id}")
     async def get_item(item_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):

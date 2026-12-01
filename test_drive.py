@@ -190,7 +190,7 @@ def test_cross_organization_access_is_denied_everywhere(env):
     assert c.get(f"/drive/download-requests/{req['id']}", headers=g).status_code == 404
     assert c.post(f"/drive/download-requests/{req['id']}/approve", json={}, headers=g).status_code == 404
     assert c.get("/drive/download-requests", params={"scope": "review"}, headers=g).json()["requests"] == []
-    # Site admins are not exempt from the tenant boundary.
+    # is_admin without a superadmin/admin role is not exempt from the tenant boundary.
     env.db.query(User).filter(User.username == "siteadmin").update({User.organization_id: 2})
     env.db.commit()
     assert c.get(f"/docs/{doc['id']}", headers=env.as_("siteadmin")).status_code == 404
@@ -488,3 +488,46 @@ def test_viewer_session_previews_files_read_only(env, monkeypatch):
     assert c.get(f"/wopi/files/{odd['id']}", params={"access_token": token}).status_code == 401
     folder = c.post("/drive/folders", json={"name": "F"}, headers=a).json()
     assert c.post(f"/drive/items/{folder['id']}/viewer-session", headers=a).status_code == 404
+
+
+# ── Platform admins ──────────────────────────────────────────────────────────
+
+def test_platform_superadmin_and_admin_reach_every_organization(env):
+    env.db.add_all([
+        User(username="super", phone_number="+9101", is_active=True, is_admin=True, admin_role="superadmin"),
+        User(username="plat", phone_number="+9102", is_active=True, is_admin=True, admin_role="admin"),
+        User(username="oper", phone_number="+9103", is_active=True, is_admin=True, admin_role="operator"),
+    ])
+    env.db.commit()
+    c = env.client
+    acme_doc = _doc(env)                      # alice, org 1, private
+    globex_doc = _doc(env, user="mallory")    # org 2, private
+    req = _request(env, globex_doc["id"], user="mallory")
+
+    for name in ("super", "plat"):
+        h = env.as_(name)
+        me = c.get("/drive/me", headers=h).json()
+        assert me["is_site_admin"] is True and me["has_drive"] is True
+        assert {o["id"] for o in me["organizations"]} == {1, 2}
+        # Any item, any organization, as owner.
+        for doc in (acme_doc, globex_doc):
+            r = c.get(f"/drive/items/{doc['id']}", headers=h)
+            assert r.status_code == 200 and r.json()["role"] == "owner", name
+        # Lists need an organization picked; then everything at the top level shows.
+        assert c.get("/drive/items", params={"view": "all"}, headers=h).status_code == 400
+        h2 = {**h, "X-Drive-Organization": "2"}
+        assert [i["id"] for i in c.get("/drive/items", params={"view": "all"}, headers=h2).json()["items"]] == [globex_doc["id"]]
+        assert c.get("/drive/me", headers=h2).json()["can_approve_downloads"] is True
+        assert c.get("/drive/download-requests", params={"scope": "review"}, headers=h2).json()["requests"][0]["id"] == req["id"]
+        assert c.get("/drive/items", params={"view": "all"}, headers={**h, "X-Drive-Organization": "99"}).status_code == 404
+    # New items land in the picked organization.
+    folder = c.post("/drive/folders", json={"name": "Audit"}, headers={**env.as_("super"), "X-Drive-Organization": "1"}).json()
+    assert folder["organization_id"] == 1
+    assert c.get(f"/drive/items/{folder['id']}", headers=env.as_("alice")).status_code == 404  # private to its owner
+    assert c.post(f"/drive/download-requests/{req['id']}/approve", json={}, headers=env.as_("plat")).status_code == 200
+
+    # Operators, plain is_admin without a role, and members of other orgs are still kept out.
+    assert c.get(f"/drive/items/{acme_doc['id']}", headers=env.as_("oper")).status_code == 404
+    assert c.get(f"/drive/items/{acme_doc['id']}", headers=env.as_("mallory")).status_code == 404
+    assert c.get("/drive/items", params={"view": "all"}, headers=env.as_("alice")).status_code == 403
+    assert c.get("/drive/items", params={"view": "all"}, headers=env.as_("acme")).status_code == 200

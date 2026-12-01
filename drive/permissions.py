@@ -2,8 +2,11 @@
 
 Checked on every request, in this order:
   1. Tenant boundary: the user's ``organization_id`` must equal the item's.
-     There is no exception, not even for site admins (they have the separate
-     /admin/drive archive). Inactive or suspended users get nothing.
+     Inactive or suspended users get nothing. The one exception is a platform
+     admin (``is_admin`` with ``admin_role`` superadmin or admin; operators are
+     not included): they act as owner of every organization's Drive and can
+     approve its downloads, and choose which organization they are working in
+     with the ``X-Drive-Organization`` header (see ``drive_org_id``).
   2. Deleted items (or items under a deleted folder) are invisible.
   3. The organization account (``is_org_account``) is owner of everything in
      its organization's Drive.
@@ -39,7 +42,28 @@ def user_is_usable(user) -> bool:
                 and getattr(user, "suspended_at", None) is None)
 
 
+SITE_ADMIN_ROLES = {"superadmin", "admin"}
+
+
+def is_site_admin(user) -> bool:
+    """Platform superadmin or admin: full access to every organization's Drive."""
+    return bool(user_is_usable(user) and getattr(user, "is_admin", False)
+                and getattr(user, "admin_role", None) in SITE_ADMIN_ROLES)
+
+
+def drive_org_id(user) -> Optional[int]:
+    """The organization whose Drive this request works in: a member's own, or
+    for a site admin the one they picked (set per request by routes.build_router)."""
+    if is_site_admin(user):
+        picked = getattr(user, "_drive_org_id", None)
+        return int(picked) if picked else None
+    own = getattr(user, "organization_id", None)
+    return int(own) if own else None
+
+
 def same_tenant(user, organization_id: Optional[int]) -> bool:
+    if organization_id is not None and is_site_admin(user):
+        return True
     own = getattr(user, "organization_id", None)
     return own is not None and organization_id is not None and int(own) == int(organization_id)
 
@@ -62,7 +86,7 @@ def effective_role(db: Session, user, item: Optional[DriveItem]) -> Optional[str
     chain = ancestors(db, item)
     if any(node.deleted_at is not None for node in chain):
         return None
-    if is_org_account(user):
+    if is_org_account(user) or is_site_admin(user):
         return "owner"
     uid = int(user.id)
     role = None
@@ -95,16 +119,19 @@ def require_item(db: Session, user, item_id: str, need: str = "viewer",
 
 
 def require_org_member(user) -> int:
-    org_id = getattr(user, "organization_id", None)
+    org_id = drive_org_id(user)
     if not org_id:
+        if is_site_admin(user):
+            raise HTTPException(status_code=400, detail="Choose an organization (X-Drive-Organization header)")
         raise HTTPException(status_code=403, detail="Drive needs an organization membership")
-    return int(org_id)
+    return org_id
 
 
 def is_download_approver(user, organization_id: int) -> bool:
     """The organization account, or staff explicitly granted approve_downloads,
-    in the same organization as the request. Site admins and "*" holders are
-    not approvers unless granted approve_downloads by name."""
+    in the same organization as the request, or a platform superadmin/admin
+    (any organization). "*" holders are not approvers unless granted
+    approve_downloads by name."""
     if not user_is_usable(user) or not same_tenant(user, organization_id):
         return False
-    return is_org_account(user) or has_explicit_org_privilege(user, "approve_downloads")
+    return is_org_account(user) or is_site_admin(user) or has_explicit_org_privilege(user, "approve_downloads")
