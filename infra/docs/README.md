@@ -19,7 +19,12 @@ API ──▶ COLLABORA_URL/hosting/discovery (which URL opens which file type)
 
 ## Install
 
-You need a DNS A record for the editor's name, pointing at the box, and Docker on that box.
+The Drive web app lives at `https://drivedilarion.eibstratoc.com` and the editor
+at `https://docsdilarion.eibstratoc.com`. The Drive origin is
+in the API's default CORS list. If production sets `CORS_ALLOW_ORIGINS`, that
+variable replaces the whole list, so add the Drive origin there too.
+
+You need a DNS A record for `docsdilarion.eibstratoc.com`, pointing at the box, and Docker on that box.
 
 On the server, as root, run this from this folder:
 
@@ -46,10 +51,10 @@ At the end it prints the backend settings.
 
 | Variable | Value | Why |
 |---|---|---|
-| `COLLABORA_URL` | `http://127.0.0.1:9980` if the editor runs on the API box, else `https://docs…` | backend reads `/hosting/discovery` |
-| `COLLABORA_PUBLIC_URL` | `https://docs…` | rewrites discovery URLs to what browsers can reach |
-| `DRIVE_WOPI_BASE_URL` | the API's public base, same as `WOPI_HOST` | the `WOPISrc` the editor calls back |
-| `DRIVE_EDITOR_PAGE_ORIGIN` | the Drive app's origin | lets the editor post load/save events, which drive the "Saved" chip |
+| `COLLABORA_URL` | `http://127.0.0.1:9980` if the editor runs on the API box, else `https://docsdilarion.eibstratoc.com` | backend reads `/hosting/discovery` |
+| `COLLABORA_PUBLIC_URL` | `https://docsdilarion.eibstratoc.com` | rewrites discovery URLs to what browsers can reach |
+| `DRIVE_WOPI_BASE_URL` | `https://apidilarion.eibstratoc.com` (same as `WOPI_HOST`) | the `WOPISrc` the editor calls back |
+| `DRIVE_EDITOR_PAGE_ORIGIN` | `https://drivedilarion.eibstratoc.com` | lets the editor post load/save events, which drive the "Saved" chip |
 | `DRIVE_WOPI_ALLOWED_IPS` | IP the API sees for editor requests | an editor token then only works from the editor, not a browser |
 
 `DRIVE_WOPI_ALLOWED_IPS` is matched against `request.client.host`. If the API
