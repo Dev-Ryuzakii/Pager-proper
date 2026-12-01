@@ -4786,6 +4786,7 @@ async def lifespan(app: FastAPI):
                                     "meeting_id": meeting.id,
                                     "title": title_text,
                                     "join_code": meeting.join_code,
+                                    "join_url": _meeting_join_url(meeting.join_code),
                                     "scheduled_at": _iso(meeting.scheduled_at),
                                 }
                             })
@@ -7991,6 +7992,13 @@ TURN_AUTH_SECRET = os.getenv("TURN_AUTH_SECRET", "")
 TURN_REST_PORT = int(os.getenv("TURN_REST_PORT", "3479"))
 TURN_TLS_PORT = int(os.getenv("TURN_REST_TLS_PORT", "5350"))
 TURN_CRED_TTL = int(os.getenv("TURN_CRED_TTL_SECONDS", str(12 * 3600)))
+# The address coturn actually answers on. The TURN_REALM hostname has pointed
+# at a different public IP than the one the router forwards to coturn, and
+# then every relay handed out was dead: calls and meetings behind a firewall
+# could never connect. When this is set, plain turn: URLs on the IP go out
+# first, so a DNS mistake can't take relaying down. turns: (TLS) stays on the
+# hostname, because the certificate is for the name.
+TURN_PUBLIC_IP = os.getenv("TURN_PUBLIC_IP", "").strip()
 
 # Fallback for coturn deployments running lt-cred-mech (fixed username/password
 # in turnserver.conf) instead of the REST API's static-auth-secret. Used only
@@ -8053,12 +8061,19 @@ async def get_ice_servers(current_user: User = Depends(get_current_user)):
                 hashlib.sha1,
             ).digest()
         ).decode("utf-8")
+        turn_urls = []
+        if TURN_PUBLIC_IP:
+            turn_urls += [
+                f"turn:{TURN_PUBLIC_IP}:{TURN_REST_PORT}",
+                f"turn:{TURN_PUBLIC_IP}:{TURN_REST_PORT}?transport=tcp",
+            ]
+        turn_urls += [
+            f"turn:{TURN_REALM}:{TURN_REST_PORT}",
+            f"turn:{TURN_REALM}:{TURN_REST_PORT}?transport=tcp",
+            f"turns:{TURN_REALM}:{TURN_TLS_PORT}?transport=tcp",
+        ]
         ice_servers.append({
-            "urls": [
-                f"turn:{TURN_REALM}:{TURN_REST_PORT}",
-                f"turn:{TURN_REALM}:{TURN_REST_PORT}?transport=tcp",
-                f"turns:{TURN_REALM}:{TURN_TLS_PORT}?transport=tcp",
-            ],
+            "urls": turn_urls,
             "username": username,
             "credential": credential,
         })
@@ -9685,6 +9700,16 @@ async def giphy_trending(
     return {"results": results}
 
 
+# Shareable meeting links. The web app (web.dilarion.xyz) opens /meet/<code>
+# straight into the meeting lobby after sign-in, and the desktop and Android
+# apps catch the same link when it's tapped inside a chat.
+MEETING_LINK_BASE = os.getenv("MEETING_LINK_BASE", "https://web.dilarion.xyz/meet").rstrip("/")
+
+
+def _meeting_join_url(join_code: Optional[str]) -> Optional[str]:
+    return f"{MEETING_LINK_BASE}/{join_code}" if join_code else None
+
+
 @app.post("/meetings/create")
 async def create_meeting(
     payload: MeetingCreateRequest,
@@ -9737,6 +9762,8 @@ async def create_meeting(
             "kind": "scheduled",
             "meeting_id": meeting.id,
             "join_code": join_code,
+            "join_url": _meeting_join_url(join_code),
+            "host_username": str(getattr(current_user, 'username', '')),
             "title": meeting.title,
             "scheduled_at": _iso(meeting.scheduled_at),
             "duration_minutes": meeting.duration_minutes,
@@ -9757,7 +9784,10 @@ async def create_meeting(
     return {
         "meeting_id": meeting.id,
         "join_code": join_code,
+        "join_url": _meeting_join_url(join_code),
         "scheduled_at": _iso(meeting.scheduled_at),
+        "duration_minutes": meeting.duration_minutes,
+        "title": meeting.title,
     }
 
 
@@ -9791,6 +9821,7 @@ async def list_upcoming_meetings(
             "duration_minutes": m.duration_minutes,
             "status": "live" if m.status == "live" and starts_at <= now else "upcoming",
             "join_code": m.join_code,
+            "join_url": _meeting_join_url(m.join_code),
             "creator_username": str(getattr(creator, "username", "")),
             "group_id": m.group_id,
         })
@@ -9841,6 +9872,7 @@ def _meeting_calendar_dict(m: Meeting, occurrence_at: datetime, creator_username
         "recurrence": m.recurrence,
         "status": m.status,
         "join_code": m.join_code,
+        "join_url": _meeting_join_url(m.join_code),
         "creator_username": creator_username,
         "group_id": m.group_id,
         "waiting_room_enabled": bool(m.waiting_room_enabled),
@@ -10313,7 +10345,7 @@ async def _sync_meeting_to_google(meeting_id: int, cancelled: bool = False) -> N
         starts = _as_utc(meeting.scheduled_at)
         ends = starts + timedelta(minutes=int(meeting.duration_minutes or 60))
         title = meeting.title or "Meeting"
-        description = f"Scheduled in Dilarion. Join code: {meeting.join_code}"
+        description = f"Scheduled in Dilarion.\nJoin: {_meeting_join_url(meeting.join_code)}\nJoin code: {meeting.join_code}"
         participants = db.query(MeetingParticipant).filter(MeetingParticipant.meeting_id == meeting_id).all()
         for p in participants:
             await _push_google_event(

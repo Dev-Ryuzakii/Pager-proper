@@ -131,3 +131,42 @@ udp 3478            control (legacy)
 udp 3479            control (rest)
 udp 49160-49500     relay media (leave "to ports" blank to preserve the port)
 ```
+
+## Meetings can't connect ("Can't reach the server", black tile on the other side)
+
+Signalling (WebSocket) and media (ICE) are separate. When signalling works and
+media doesn't, the other people see you join, you see an error, and they keep a
+dead tile. Media needs ONE of these paths to work end to end. Found 2026-12-01:
+
+1. **`turndilarion.eibstratoc.com` pointed at `41.242.60.243`, but coturn only
+   answers on `41.242.60.238`.** Every TURN relay the API handed out was dead.
+   Fix DNS: A record `turndilarion` -> `41.242.60.238`, proxy OFF. Until DNS
+   is fixed, set `TURN_PUBLIC_IP=41.242.60.238` in the backend `.env`; the API
+   then also hands out `turn:41.242.60.238:3479` URLs, which skip DNS.
+2. **LiveKit guessed its public IP** (`use_external_ip: true`). Behind this
+   router the guess is the OUTBOUND address, not the one forwarded inbound.
+   `livekit/livekit.yaml` now pins `node_ip: 41.242.60.238` and uses one UDP
+   port (7882) instead of 50000-60000.
+3. **coturn refused to relay to the SFU** because LiveKit lives on a private
+   address (`denied-peer-ip=172.16.0.0-172.31.255.255`). Both coturn configs
+   now carry `allowed-peer-ip=172.16.100.43`.
+4. **LiveKit's built-in TURN** is enabled (UDP 3481, TLS 5351). It relays
+   inside the SFU, so it works even when nothing above does.
+
+Router (MikroTik) dst-nat to `172.16.100.43`, ADD these, don't edit the
+existing TCP rule: UDP 7882, UDP 3481, TCP 5351 (TCP 7880/7881 already work).
+
+On the VPS:
+
+```bash
+cd ~/Pager-proper && git pull
+sudo sed -i '/^denied-peer-ip=172.16.0.0-172.31.255.255$/a allowed-peer-ip=172.16.100.43' /etc/coturn/turnserver-rest.conf /etc/coturn/turnserver-legacy.conf
+sudo systemctl restart coturn-rest coturn-legacy
+cd livekit && docker compose up -d livekit      # picks up livekit.yaml + cert mount
+echo 'TURN_PUBLIC_IP=41.242.60.238' >> ../.env && bash ../scripts/deploy_backend_update.sh
+```
+
+Check from a machine OUTSIDE the office network (a phone hotspot):
+<https://livekit.io/connection-test> with a token from the app, or join a
+meeting with Wi-Fi off. Desktop logs `[livekit] connected on attempt N via …`
+whenever the first route failed, which tells you which path is still broken.

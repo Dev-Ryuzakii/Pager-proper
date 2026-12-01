@@ -5,10 +5,38 @@
 port: 7880
 
 rtc:
+  # The VPS is NOT on a public IP: it holds 172.16.100.43 behind the MikroTik
+  # router, and the public 41.242.60.238 lives on the router (see
+  # infra/turn/README.md). `use_external_ip: true` made LiveKit guess its
+  # public address with STUN, which returns whatever address the router uses
+  # for OUTBOUND traffic. That is not guaranteed to be the address the router
+  # forwards INBOUND, so clients were handed candidates nobody could reach:
+  # signalling worked (others saw you join), media never did ("Can't reach
+  # the server", or a black tile on the other side). Pin the address instead.
+  use_external_ip: false
+  node_ip: 41.242.60.238
+
+  # ICE over TCP. Already reachable through the router.
   tcp_port: 7881
-  port_range_start: 50000
-  port_range_end: 60000
-  use_external_ip: true   # VPS is on a public IP, no NAT to punch through
+
+  # One UDP port for every call (LiveKit muxes all peers onto it) instead of a
+  # 10,000-port range. One router rule: UDP 7882 -> 172.16.100.43:7882.
+  udp_port: 7882
+
+# LiveKit's built-in TURN. It relays INSIDE the SFU process, so it needs no
+# hairpin NAT and is not blocked by coturn's private-address deny list. This is
+# the route clients fall back to when direct UDP/TCP is blocked (corporate
+# Wi-Fi, some mobile carriers). TLS on 5351 looks like HTTPS to firewalls.
+# Router: TCP 5351 and UDP 3481 -> 172.16.100.43. The cert is coturn's
+# (same turndilarion.eibstratoc.com name), mounted by docker-compose.yml.
+turn:
+  enabled: true
+  domain: turndilarion.eibstratoc.com
+  tls_port: 5351
+  udp_port: 3481
+  external_tls: false
+  cert_file: /etc/livekit-certs/fullchain.pem
+  key_file: /etc/livekit-certs/privkey.pem
 
 keys:
   # REPLACE with your generated key/secret pair. Do not commit real values.

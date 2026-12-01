@@ -18,8 +18,9 @@ version: "3.9"
 #        mkdir -p ~/Pager-proper/meeting_recordings
 #   5. Edit the egress volume mount two lines down to that same absolute path.
 #   6. docker compose up -d
-#   7. Open firewall: 7880/tcp (signaling), 7881/tcp (TCP media fallback),
-#      50000-60000/udp (RTC media - the bulk of the range LiveKit actually uses).
+#   7. Open firewall AND forward on the router to 172.16.100.43:
+#      7880/tcp (signalling), 7881/tcp (ICE over TCP), 7882/udp (all media),
+#      3481/udp + 5351/tcp (LiveKit's built-in TURN). See livekit.yaml.
 #   8. pip install -r requirements_postgresql.txt (picks up livekit-api) and
 #      restart the backend (pm2 restart ...) so the livekit-token route,
 #      recording start/stop, and env vars take effect.
@@ -41,6 +42,9 @@ services:
     network_mode: host
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
+      # TLS cert for LiveKit's built-in TURN (turn: in livekit.yaml). Same
+      # name as coturn's, so reuse its renewed copy.
+      - /etc/coturn/certs:/etc/livekit-certs:ro
 
   redis:
     image: redis:7-alpine
