@@ -3,6 +3,7 @@
 Drive
   GET    /drive/me                        organization, and whether this user approves downloads
   GET    /drive/items                     list a folder, or a root view (mine / shared / organization / recent), or search
+                                          (shared also lists files sent and received in chats; see chat_files.py)
   GET    /drive/items/{id}                metadata (stable link)
   GET    /drive/folders/{id}              folder, breadcrumbs and children (stable link)
   POST   /drive/folders                   create a folder
@@ -45,6 +46,7 @@ from .permissions import (
     require_org_member, same_tenant,
     user_is_usable,
 )
+from .chat_files import shared_chat_entries
 from .storage import get_storage
 
 MAX_UPLOAD_BYTES = int(float(os.environ.get("DRIVE_MAX_UPLOAD_MB", "100")) * 1024 * 1024)
@@ -154,6 +156,9 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
     ):
         org_id = require_org_member(current_user)
         base = db.query(DriveItem).filter(DriveItem.organization_id == org_id, DriveItem.deleted_at.is_(None))
+        if not parent_id:
+            # Copies of chat attachments only show under Shared with me.
+            base = base.filter(DriveItem.source_media_id.is_(None))
         if q and q.strip():
             like = f"%{q.strip()}%"
             rows = base.filter(DriveItem.name.ilike(like)).order_by(DriveItem.updated_at.desc()).limit(SCAN_LIMIT).all()
@@ -170,7 +175,12 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
             rows = base.filter(DriveItem.parent_id.is_(None), DriveItem.owner_id == uid)
         elif view == "shared":
             shared_ids = db.query(DriveItemPermission.item_id).filter(DriveItemPermission.user_id == uid)
-            rows = base.filter(DriveItem.id.in_(shared_ids), DriveItem.owner_id != uid)
+            rows = base.filter(DriveItem.id.in_(shared_ids), DriveItem.owner_id != uid).order_by(
+                DriveItem.kind != "folder", DriveItem.name).offset(offset).limit(limit).all()
+            items = _visible(db, current_user, rows)
+            if offset == 0:
+                items += shared_chat_entries(db, current_user)
+            return {"view": view, "items": items}
         elif view == "all":
             if not (is_org_account(current_user) or is_site_admin(current_user)):
                 raise HTTPException(status_code=403, detail="Only the organization account and platform admins can list everything")

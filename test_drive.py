@@ -531,3 +531,69 @@ def test_platform_superadmin_and_admin_reach_every_organization(env):
     assert c.get(f"/drive/items/{acme_doc['id']}", headers=env.as_("mallory")).status_code == 404
     assert c.get("/drive/items", params={"view": "all"}, headers=env.as_("alice")).status_code == 403
     assert c.get("/drive/items", params={"view": "all"}, headers=env.as_("acme")).status_code == 200
+
+
+def test_chat_files_show_under_shared_with_me(env, tmp_path, monkeypatch):
+    from database_models import Group, GroupMember, Media, Message
+
+    monkeypatch.setenv("MEDIA_UPLOAD_DIR", str(tmp_path / "media"))
+    (tmp_path / "media").mkdir()
+    db = env.db
+    ids = {u.username: u.id for u in db.query(User).all()}
+    db.add(Group(id=7, name="Board", created_by=ids["alice"]))
+    db.add_all([GroupMember(group_id=7, user_id=ids["alice"]), GroupMember(group_id=7, user_id=ids["bob"])])
+    db.commit()
+
+    def attach(name, sender, recipient=None, group=None, **extra):
+        msg = Message(sender_id=ids[sender], recipient_id=ids[recipient] if recipient else None, group_id=group,
+                      encrypted_content="x", content_type="file", is_deleted=extra.pop("deleted", False))
+        db.add(msg)
+        db.flush()
+        path = tmp_path / "media" / f"{name}.bin"
+        path.write_bytes(b"bytes of " + name.encode())
+        media = Media(media_id=f"m-{name}", filename=name, file_size=len(name), media_type=extra.pop("media_type", "document"),
+                      content_type=extra.pop("content_type", "application/pdf"), encrypted_file_path=str(path),
+                      message_id=msg.id, sender_id=ids[sender], recipient_id=ids[recipient] if recipient else None,
+                      group_id=group, **extra)
+        db.add(media)
+        db.commit()
+
+    attach("to-bob.pdf", "alice", "bob")
+    attach("from-bob.pdf", "bob", "alice")
+    attach("board.pdf", "bob", group=7)
+    attach("once.pdf", "bob", "alice", auto_delete=True)
+    attach("gone.pdf", "bob", "alice", deleted=True)
+    attach("voice.m4a", "bob", "alice", content_type="audio/mp4", media_type="voice")
+    attach("private.pdf", "bob", "acme")
+
+    shared = env.client.get("/drive/items?view=shared", headers=env.as_("alice")).json()["items"]
+    chat = {i["name"]: i for i in shared if i.get("source") == "chat"}
+    assert set(chat) == {"to-bob.pdf", "from-bob.pdf", "board.pdf"}
+    assert chat["to-bob.pdf"]["chat"]["direction"] == "sent"
+    assert chat["from-bob.pdf"]["chat"]["where"]["person"]["username"] == "bob"
+    assert chat["board.pdf"]["chat"]["where"] == {"type": "group", "id": 7, "name": "Board"}
+    assert chat["from-bob.pdf"]["id"] == "chat-m-from-bob.pdf"
+
+    # Opening makes alice's private copy, once, and the list then points at it.
+    r = env.client.post("/drive/chat-files/m-from-bob.pdf/open", headers=env.as_("alice"))
+    assert r.status_code == 200, r.text
+    copy = r.json()
+    assert copy["kind"] == "file" and copy["role"] == "owner" and copy["owner_id"] == ids["alice"]
+    again = env.client.post("/drive/chat-files/m-from-bob.pdf/open", headers=env.as_("alice")).json()
+    assert again["id"] == copy["id"]
+    shared = env.client.get("/drive/items?view=shared", headers=env.as_("alice")).json()["items"]
+    assert any(i["id"] == copy["id"] and i["source"] == "chat" for i in shared)
+    # ...but not in My Drive, Recent or search.
+    for view in ("mine", "recent"):
+        names = [i["name"] for i in env.client.get(f"/drive/items?view={view}", headers=env.as_("alice")).json()["items"]]
+        assert "from-bob.pdf" not in names
+    assert env.client.get("/drive/items?q=from-bob", headers=env.as_("alice")).json()["items"] == []
+    # The copy goes through download approval like any Drive file.
+    _request(env, copy["id"])
+
+    # Excluded attachments and other people's chats cannot be opened.
+    for media_id in ("m-once.pdf", "m-gone.pdf", "m-voice.m4a", "m-private.pdf"):
+        assert env.client.post(f"/drive/chat-files/{media_id}/open", headers=env.as_("alice")).status_code == 404
+    # mallory (another organization) sees none of it.
+    names = [i["name"] for i in env.client.get("/drive/items?view=shared", headers=env.as_("mallory")).json()["items"]]
+    assert names == []

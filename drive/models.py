@@ -50,6 +50,9 @@ class DriveItem(Base):
     # A decoy is a plausible stand-in document. Download policy is identical for
     # decoys and real items: nothing in the download path reads this flag.
     is_decoy = Column(Boolean, nullable=False, default=False)
+    # Set on a user's copy of a chat attachment (media.media_id). Such copies
+    # only show under Shared with me; see chat_files.py.
+    source_media_id = Column(String(255), nullable=True, index=True)
     # private: owner + explicit shares (+ the organization account).
     # organization: every member of the organization can view.
     visibility = Column(String(16), nullable=False, default="private")
