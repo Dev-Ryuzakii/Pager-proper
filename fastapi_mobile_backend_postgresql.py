@@ -4284,6 +4284,22 @@ class AdminService:
             ).delete()
 
             # ── 3. Remote commands (issued_by or target) ──────────────────────
+            # command_audit_logs.command_id FKs remote_commands, so the audit
+            # rows go first: this user's own rows are deleted, and any other
+            # row that points at one of these commands keeps its history but
+            # loses the link.
+            db.query(CommandAuditLog).filter(
+                or_(CommandAuditLog.admin_id == user_id,
+                    CommandAuditLog.target_user_id == user_id)
+            ).delete(synchronize_session=False)
+            user_command_ids = db.query(RemoteCommand.id).filter(
+                or_(RemoteCommand.issued_by_admin_id == user_id,
+                    RemoteCommand.target_user_id == user_id)
+            )
+            db.query(CommandAuditLog).filter(
+                CommandAuditLog.command_id.in_(user_command_ids.scalar_subquery())
+            ).update({"command_id": None}, synchronize_session=False)
+            db.flush()
             db.query(RemoteCommand).filter(
                 or_(RemoteCommand.issued_by_admin_id == user_id,
                     RemoteCommand.target_user_id == user_id)
