@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Dilarion Docs</title>
+  <desc id="desc">An open purple writing folio with a central spine and ink lines.</desc>
+  <path d="M69 117c65-26 130-19 187 22v306c-57-41-122-48-187-22V117Z" fill="#A594EE"/>
+  <path d="M443 117c-65-26-130-19-187 22v306c57-41 122-48 187-22V117Z" fill="#6550C9"/>
+  <path d="M256 139v306" stroke="#4D3AB1" stroke-width="10" stroke-linecap="round"/>
+  <path d="M104 175c42-9 80-5 114 13M104 222c42-9 80-5 114 13M104 269c42-9 80-5 114 13" fill="none" stroke="#F8F6FF" stroke-width="16" stroke-linecap="round"/>
+  <path d="M294 192c32-20 69-29 111-23M294 239c32-20 69-29 111-23M294 286c32-20 69-29 111-23" fill="none" stroke="#EAE5FF" stroke-width="16" stroke-linecap="round"/>
+  <path d="M80 429c66-24 124-14 176 22 52-36 110-46 176-22" fill="none" stroke="#4834A7" stroke-width="14" stroke-linecap="round"/>
+</svg>
