@@ -31,7 +31,7 @@ Probed from outside the office on 2 Dec 2026:
 
 ### 1. LiveKit: advertise the LAN address too (VPS)
 
-`livekit.yaml` in this repo now has, under `rtc:`:
+The prod container (`dilarion-livekit` on the cmdops VPS) mounts `/home/cmdops/Pager-proper/media/livekit.yaml`, NOT `livekit/livekit.yaml`. Its `rtc:` block must match `media/livekit.yaml` in this repo, which adds:
 
 ```yaml
   advertise_internal_ip: true
@@ -40,11 +40,11 @@ Probed from outside the office on 2 Dec 2026:
       - 172.16.100.0/24
 ```
 
-Copy those lines into the prod `/home/cmdops/Pager-proper/livekit/livekit.yaml`
+Replace the `rtc:` block of the prod `/home/cmdops/Pager-proper/media/livekit.yaml`
 (keep the prod `keys:` — they differ from this repo), then:
 
 ```bash
-cd ~/Pager-proper/livekit
+cd ~/Pager-proper/media
 docker compose pull livekit
 docker compose up -d livekit
 docker compose logs --tail=50 livekit
