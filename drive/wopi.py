@@ -69,6 +69,9 @@ logger = logging.getLogger(__name__)
 TOKEN_TTL_SECONDS = int(os.environ.get("DRIVE_EDITOR_TOKEN_TTL_SECONDS", "1800"))
 LOCK_SECONDS = 30 * 60
 MAX_DOC_BYTES = int(float(os.environ.get("DRIVE_MAX_DOCUMENT_MB", "100")) * 1024 * 1024)
+# Origin of the Docs page that embeds the editor (e.g. https://docs.dilarion.xyz).
+# With it the editor posts load / modified / saved events to that page.
+EDITOR_PAGE_ORIGIN = os.environ.get("DRIVE_EDITOR_PAGE_ORIGIN", "").strip().rstrip("/")
 _discovery_cache = {"at": 0.0, "actions": None}
 
 
@@ -286,6 +289,7 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
             "HidePrintOption": True,
             "DisableCopy": True,
             "EnableOwnerTermination": False,
+            **({"PostMessageOrigin": EDITOR_PAGE_ORIGIN} if EDITOR_PAGE_ORIGIN else {}),
         }
 
     @router.get("/wopi/files/{file_id}/contents")
