@@ -4051,6 +4051,20 @@ class EmergencyService:
         )
 
 
+
+def _user_by_login_name(db: Session, username: str, *filters):
+    """Find the account a sign-in names. Usernames are stored lowercase, but
+    phone keyboards capitalise the first letter ("Ada" for "ada"), which made
+    the exact match fail with "invalid username or token". An exact match
+    still wins, so an older mixed-case username keeps working."""
+    name = (username or "").strip()
+    if not name:
+        return None
+    user = db.query(User).filter(User.username == name, *filters).first()
+    if user is None:
+        user = db.query(User).filter(func.lower(User.username) == name.lower(), *filters).first()
+    return user
+
 class AdminService:
     """Service class for admin operations"""
     
@@ -4067,11 +4081,7 @@ class AdminService:
         # A suspended account never authenticates: the caller turns this None
         # into the same generic 401 a wrong token produces, so nothing signals
         # to the user that they were suspended.
-        user = db.query(User).filter(
-            User.username == username,
-            User.is_active == True,
-            User.suspended_at.is_(None),
-        ).first()
+        user = _user_by_login_name(db, username, User.is_active == True, User.suspended_at.is_(None))
         if user and bool(getattr(user, "is_admin", False)):
             # Admins authenticate only via the dedicated password flow below.
             # Clearing `user` here is essential: otherwise the account is found
@@ -4106,11 +4116,7 @@ class AdminService:
     @staticmethod
     def authenticate_admin(db: Session, username: str, password: str, ip_address: Optional[str] = None) -> Optional[User]:
         """Authenticate admin user with password"""
-        user = db.query(User).filter(
-            User.username == username, 
-            User.is_admin == True,
-            User.is_active == True
-        ).first()
+        user = _user_by_login_name(db, username, User.is_admin == True, User.is_active == True)
         
         if user and user.password_hash:
             if verify_password(password, user.password_hash):
