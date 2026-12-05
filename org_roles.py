@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
 
 from database_models import Base, Group, GroupMember, Organization, User
+from org_guests import active_org_id, guest_permissions, is_guest_context, org_ctx
 from org_privileges import ORG_PRIVILEGES, is_org_account
 
 # ─── Permission catalogue ─────────────────────────────────────────────────────
@@ -202,7 +203,7 @@ def resolve_org(db: Session, user, requested: Optional[int] = None) -> int:
     """The organization a request acts on. Members always get their own (a requested
     id is ignored). Site admins get the requested one, else their own, else the
     first organization, so they never hit "membership required"."""
-    own = getattr(user, "organization_id", None)
+    own = active_org_id(user)
     if not is_site_admin(user):
         if not own:
             raise HTTPException(status_code=403, detail="An organization membership is required")
@@ -240,6 +241,13 @@ def ensure_builtin_roles(db: Session, org_id: int) -> Dict[str, OrgRole]:
 
 
 def user_role(db: Session, user) -> Optional[OrgRole]:
+    ctx = org_ctx(user)
+    if ctx is not None and ctx.is_guest:
+        # A guest's role lives on their membership in the host organization.
+        role = None
+        if ctx.role_id:
+            role = db.query(OrgRole).filter(OrgRole.id == ctx.role_id, OrgRole.organization_id == ctx.org_id).first()
+        return role or ensure_builtin_roles(db, ctx.org_id)["guest"]
     org_id = getattr(user, "organization_id", None)
     if not org_id:
         return None
@@ -262,6 +270,9 @@ def effective_permissions(db: Session, user) -> set:
     if _is_superuser(user):
         return set(ALL_PERMISSIONS)
     role = user_role(db, user)
+    if is_guest_context(user):
+        # Home privileges stay home; the host's role is capped and narrowed by the grants.
+        return guest_permissions(role.permissions or [], org_ctx(user).grants) & ALL_PERMISSIONS
     perms = set(role.permissions or []) if role else set(_MEMBER_DEFAULTS)
     legacy = getattr(user, "org_privileges", None) or []
     if "*" in legacy:
@@ -291,7 +302,8 @@ def has_permission(db: Session, user, perm: str, group_id: Optional[int] = None)
         return True
     settings = group_settings(db, group_id)
     role = user_role(db, user)
-    table = GROUP_GUEST_SETTINGS if role is not None and role.key == "guest" else GROUP_MEMBER_SETTINGS
+    guestish = is_guest_context(user) or (role is not None and role.key == "guest")
+    table = GROUP_GUEST_SETTINGS if guestish else GROUP_MEMBER_SETTINGS
     for setting, narrowed in table.items():
         if narrowed == perm and not settings.get(setting, True):
             return False

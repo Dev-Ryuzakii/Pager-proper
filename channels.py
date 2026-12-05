@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from database_models import Group, GroupMember, GroupMessageRead, HiddenMessage, Message, ThreadFollow, User
+from org_guests import active_org_id, can_reach, guest_grants, is_guest_context, usable_membership
 from org_privileges import has_org_privilege, is_org_account
 
 _SLUG = re.compile(r"[^a-z0-9]+")
@@ -44,9 +45,29 @@ def is_org_channel_admin(user) -> bool:
 
 
 def same_org(user, organization_id) -> bool:
+    """Is the channel's organization the one this request acts in?"""
     if getattr(user, "is_admin", False):
         return True
-    return organization_id is not None and getattr(user, "organization_id", None) == organization_id
+    return organization_id is not None and active_org_id(user) == organization_id
+
+
+def public_channels_open(user, organization_id) -> bool:
+    """May the caller browse and join this organization's public channels?
+    Guests only when their grant allows it."""
+    if not same_org(user, organization_id):
+        return False
+    grants = guest_grants(user)
+    return grants is None or bool(grants["groups"].get("join_public_channels"))
+
+
+def in_active_org(user, organization_id) -> bool:
+    """Lists show the active organization only. Legacy rows without an
+    organization stay with the home context."""
+    if getattr(user, "is_admin", False):
+        return True
+    if organization_id is None:
+        return not is_guest_context(user)
+    return active_org_id(user) == organization_id
 
 
 def posting_block(role: Optional[str], posting_policy: str, archived: bool, org_admin: bool) -> Optional[str]:
@@ -311,9 +332,15 @@ def _unique_slug(db: Session, organization_id: int, name: str, ignore_id: Option
         n += 1
 
 
-def _user_in_org(db: Session, username: str, organization_id: int) -> User:
+def _user_in_org(db: Session, username: str, organization_id: int, actor=None) -> User:
+    """A home member or usable guest of the organization; when ``actor`` is given,
+    also someone the actor may reach (guest scopes work both ways)."""
     user = db.query(User).filter(User.username == username, User.is_active == True).first()
-    if not user or user.organization_id != organization_id:
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    member = user.organization_id == organization_id or (
+        organization_id is not None and usable_membership(db, int(user.id), int(organization_id), user) is not None)
+    if not member or (actor is not None and not can_reach(actor, user, "see", db)):
         raise HTTPException(status_code=404, detail="User not found")
     return user
 
@@ -329,9 +356,12 @@ def install_channel_routes(app: FastAPI, get_current_user, get_database_session,
         current_user=Depends(get_current_user),
         db: Session = Depends(get_database_session),
     ):
-        org_id = getattr(current_user, "organization_id", None)
+        org_id = active_org_id(current_user)
         if not org_id:
             raise HTTPException(status_code=403, detail="An organization membership is required")
+        grants = guest_grants(current_user)
+        if grants is not None and not grants["groups"].get("create"):
+            raise HTTPException(status_code=403, detail="Guests in this organization cannot create channels")
         if body.visibility not in ("public", "private"):
             raise HTTPException(status_code=400, detail="visibility must be public or private")
         if body.posting_policy not in ("everyone", "admins"):
@@ -358,7 +388,7 @@ def install_channel_routes(app: FastAPI, get_current_user, get_database_session,
                 db.add(GroupMember(group_id=channel.id, user_id=int(current_user.id), role="owner"))
                 notified = [int(current_user.id)]
                 for username in body.members:
-                    member = _user_in_org(db, username, org_id)
+                    member = _user_in_org(db, username, org_id, current_user)
                     if member.id == current_user.id:
                         continue
                     db.add(GroupMember(group_id=channel.id, user_id=member.id, role="member"))
@@ -381,8 +411,10 @@ def install_channel_routes(app: FastAPI, get_current_user, get_database_session,
         current_user=Depends(get_current_user),
         db: Session = Depends(get_database_session),
     ):
-        org_id = getattr(current_user, "organization_id", None)
+        org_id = active_org_id(current_user)
         if not org_id and not getattr(current_user, "is_admin", False):
+            return []
+        if org_id and not public_channels_open(current_user, org_id):
             return []
         joined = {
             row.group_id for row in db.query(GroupMember.group_id).filter(GroupMember.user_id == int(current_user.id)).all()
@@ -414,11 +446,13 @@ def install_channel_routes(app: FastAPI, get_current_user, get_database_session,
         seen = set()
         if joined_ids:
             for channel in db.query(Group).filter(Group.kind == "channel", Group.id.in_(joined_ids)).all():
+                if not in_active_org(current_user, channel.organization_id):
+                    continue
                 rows.append(channel)
                 seen.add(channel.id)
         if is_org_channel_admin(current_user):
             extra = db.query(Group).filter(Group.kind == "channel")
-            org_id = getattr(current_user, "organization_id", None)
+            org_id = active_org_id(current_user)
             if org_id and not getattr(current_user, "is_admin", False):
                 extra = extra.filter(Group.organization_id == org_id)
             for channel in extra.all():
@@ -443,7 +477,7 @@ def install_channel_routes(app: FastAPI, get_current_user, get_database_session,
         db: Session = Depends(get_database_session),
     ):
         channel = _channel(db, channel_id)
-        if not same_org(current_user, channel.organization_id):
+        if not public_channels_open(current_user, channel.organization_id):
             raise HTTPException(status_code=404, detail="Channel not found")
         role = _role(db, channel_id, int(current_user.id))
         reason = can_join(channel.visibility, role is not None, bool(channel.is_archived))
@@ -536,7 +570,7 @@ def install_channel_routes(app: FastAPI, get_current_user, get_database_session,
         org_admin = is_org_channel_admin(current_user) and same_org(current_user, channel.organization_id)
         if role != "owner" and not org_admin:
             raise HTTPException(status_code=403, detail="Only the owner can transfer ownership")
-        target = _user_in_org(db, body.username, channel.organization_id)
+        target = _user_in_org(db, body.username, channel.organization_id, current_user)
         membership = db.query(GroupMember).filter(
             GroupMember.group_id == channel_id, GroupMember.user_id == target.id
         ).first()
@@ -563,7 +597,7 @@ def install_channel_routes(app: FastAPI, get_current_user, get_database_session,
         _require_manager(db, channel, current_user)
         if channel.is_archived:
             raise HTTPException(status_code=403, detail="This channel is archived")
-        target = _user_in_org(db, body.username, channel.organization_id)
+        target = _user_in_org(db, body.username, channel.organization_id, current_user)
         existing = db.query(GroupMember).filter(
             GroupMember.group_id == channel_id, GroupMember.user_id == target.id
         ).first()
@@ -583,7 +617,7 @@ def install_channel_routes(app: FastAPI, get_current_user, get_database_session,
     ):
         channel = _channel(db, channel_id)
         _require_manager(db, channel, current_user)
-        target = _user_in_org(db, username, channel.organization_id)
+        target = _user_in_org(db, username, channel.organization_id, current_user)
         membership = db.query(GroupMember).filter(
             GroupMember.group_id == channel_id, GroupMember.user_id == target.id
         ).first()
@@ -710,7 +744,7 @@ async def _set_archived(channel_id, archived, current_user, db, audit):
 def _set_role(db, channel_id, username, role, current_user):
     channel = _channel(db, channel_id)
     _require_manager(db, channel, current_user)
-    target = _user_in_org(db, username, channel.organization_id)
+    target = _user_in_org(db, username, channel.organization_id, current_user)
     membership = db.query(GroupMember).filter(
         GroupMember.group_id == channel_id, GroupMember.user_id == target.id
     ).first()
@@ -760,14 +794,14 @@ def search_channel_rows(db: Session, user, term: str, limit: int) -> list:
             func.lower(func.coalesce(Group.description, "")).like(like),
         ),
     )
-    org_id = getattr(user, "organization_id", None)
+    org_id = active_org_id(user)
     if org_id and not getattr(user, "is_admin", False):
         query = query.filter(Group.organization_id == org_id)
     joined = {row.group_id for row in db.query(GroupMember.group_id).filter(GroupMember.user_id == int(user.id)).all()}
     matched = []
     for channel in query.limit(limit * 3).all():
         visible = channel.id in joined or (
-            channel.visibility == "public" and same_org(user, channel.organization_id)
+            channel.visibility == "public" and public_channels_open(user, channel.organization_id)
         ) or (is_org_channel_admin(user) and same_org(user, channel.organization_id))
         if visible:
             matched.append(channel)

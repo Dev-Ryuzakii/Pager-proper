@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 
 import meeting_ai
 import meeting_notes
+from org_guests import active_org_id, can_reach, usable_membership
 from database_models import (
     ChatSettings,
     ConferenceParticipant,
@@ -242,13 +243,13 @@ def list_conversations(db: Session, user) -> list:
         "last_message": _preview(self_last, username) if self_last is not None else None,
         "unread_count": 0,
     }]
-    actor_org = getattr(user, "organization_id", None)
+    actor_org = active_org_id(user)
     is_admin = bool(getattr(user, "is_admin", False))
     for pid in partner_ids:
         person = users.get(pid)
         if not person:
             continue
-        if not is_admin and (actor_org is None or actor_org != getattr(person, "organization_id", None)):
+        if not is_admin and (actor_org is None or not can_reach(user, person, "see")):
             continue
         name = str(getattr(person, "username", "") or "")
         last = latest_by_pid.get(pid)
@@ -289,7 +290,8 @@ def recipient_users(db: Session, recording: MeetingRecording) -> list:
     for person in users:
         if person.id in seen:
             continue
-        same_org = org_id is not None and person.organization_id == org_id
+        same_org = org_id is not None and (
+            person.organization_id == org_id or usable_membership(db, int(person.id), int(org_id), person) is not None)
         if same_org or (starter is not None and person.id == starter.id):
             seen.add(person.id)
             chosen.append(person)

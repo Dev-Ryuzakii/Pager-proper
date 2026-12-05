@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
 
 from database_models import Base, Group, GroupMember, User
+from org_guests import active_org_id, org_member_ids
 from org_roles import has_permission, is_site_admin, org_scope, organization_choices, resolve_org
 
 ELEMENT_TYPES = {"sticky", "text", "rect", "ellipse", "diamond", "pen", "arrow", "line",
@@ -141,7 +142,7 @@ def install_whiteboard_routes(app: FastAPI, get_current_user, get_database_sessi
     def _can_view(db: Session, user, b: Whiteboard) -> bool:
         if is_site_admin(user):
             return True
-        if int(b.organization_id) != int(getattr(user, "organization_id", 0) or 0):
+        if int(b.organization_id) != int(active_org_id(user) or 0):
             return False
         if b.scope == "org":
             return has_permission(db, user, "view_org_whiteboard")
@@ -175,7 +176,8 @@ def install_whiteboard_routes(app: FastAPI, get_current_user, get_database_sessi
 
     def _audience(db: Session, b: Whiteboard) -> List[int]:
         if b.scope == "org":
-            return [u.id for u in db.query(User.id).filter(User.organization_id == b.organization_id,
+            ids = org_member_ids(db, int(b.organization_id))  # members and guests
+            return [u.id for u in db.query(User.id).filter(User.id.in_(ids or [-1]),
                                                            User.is_active == True).all()]  # noqa: E712
         return [m.user_id for m in db.query(GroupMember.user_id).filter(GroupMember.group_id == b.group_id).all()]
 

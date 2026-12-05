@@ -35,6 +35,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from database_models import Organization, User
+from org_guests import can_reach
 from org_privileges import is_org_account
 
 from .content import (
@@ -43,7 +44,7 @@ from .content import (
 from .models import DocumentVersion, DownloadRequest, DriveItem, DriveItemPermission, EditorToken, new_id
 from .permissions import (
     ROLE_RANK, ancestors, drive_org_id, effective_role, is_download_approver, is_site_admin, require_item,
-    require_org_member, same_tenant,
+    guest_drive_mode, require_org_member, same_tenant,
     user_is_usable,
 )
 from .chat_files import shared_chat_entries
@@ -100,6 +101,8 @@ def _one(db: Session, item: DriveItem, role: Optional[str]) -> dict:
 
 
 def _new_item(user, kind: str, name: str, parent: Optional[DriveItem], mime: Optional[str]) -> DriveItem:
+    if parent is None and guest_drive_mode(user) not in (None, "member"):
+        raise HTTPException(status_code=403, detail="Guests here can only work in folders shared with them")
     ts = now()
     return DriveItem(
         id=new_id(), organization_id=int(parent.organization_id if parent else drive_org_id(user)), owner_id=int(user.id),
@@ -354,7 +357,8 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
         else:
             raise HTTPException(status_code=400, detail="user_id or username is required")
         # Only members of the item's organization can be added; others look missing.
-        if not target or not user_is_usable(target) or not same_tenant(target, item.organization_id):
+        if (not target or not user_is_usable(target) or not same_tenant(target, item.organization_id)
+                or not can_reach(current_user, target, "see", db)):
             raise HTTPException(status_code=404, detail="Member not found in your organization")
         row = db.query(DriveItemPermission).filter(DriveItemPermission.item_id == item.id,
                                                    DriveItemPermission.user_id == target.id).first()
