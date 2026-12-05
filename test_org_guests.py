@@ -580,3 +580,43 @@ def test_websocket_events_carry_org_tags(env):
     # Already tagged broadcasts keep their organization.
     assert tag(ids["alice"], {"type": "org_broadcast", "organization_id": GLOBEX}) == [GLOBEX]
     assert tag(ids["alice"], {"type": "org_broadcast", "data": {"organization_id": GLOBEX}}) == [GLOBEX]
+
+
+def _seed_dm(env, a, b):
+    from database_models import Message
+    with env.Session() as db:
+        db.add(Message(sender_id=env.ids[a], recipient_id=env.ids[b], encrypted_content="x", content_type="text"))
+        db.commit()
+
+
+def test_invite_preview_shows_size_and_mutuals(env):
+    _seed_dm(env, "bob", "alice")  # alice knows bob; nobody else in Globex
+    inv = _invite(env, max_uses=None)
+    p = env.call("GET", f"/guest-invites/{inv['token']}/preview", "alice").json()
+    assert p["member_count"] == 3  # bob, bea, bmgr (not the organization account)
+    assert p["mutual_count"] == 1
+    assert [m["username"] for m in p["mutuals"]] == ["bob"]
+    assert set(p["mutuals"][0]) == {"id", "username", "name", "has_profile_picture"}
+    # Someone who knows nobody there sees only the size.
+    p = env.call("GET", f"/guest-invites/{inv['token']}/preview", "andy").json()
+    assert (p["member_count"], p["mutual_count"], p["mutuals"]) == (3, 0, [])
+
+
+def test_public_invite_preview_needs_no_sign_in(env):
+    inv = _invite(env, max_uses=None)
+    r = env.call("GET", f"/guest-invites/{inv['token']}/public", "nobody-signed-in")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"organization": {"name": "Globex"}, "member_count": 3}
+    env.call("DELETE", f"/organization/guest-invites/{inv['id']}", "globex_org")
+    assert env.call("GET", f"/guest-invites/{inv['token']}/public", "x").status_code == 410
+
+
+def test_group_invite_preview_shows_mutuals(env):
+    _seed_dm(env, "acme_org", "andy")
+    with env.Session() as db:
+        g = db.query(Group).filter(Group.id == env.groups["acme"]).first()
+        g.invite_code = "acmecode123"
+        db.commit()
+    p = env.call("GET", "/groups/invite/acmecode123", "acme_org").json()
+    assert p["member_count"] == 2
+    assert p["mutual_count"] == 1 and p["mutuals"][0]["username"] == "andy"
