@@ -620,3 +620,15 @@ def test_group_invite_preview_shows_mutuals(env):
     p = env.call("GET", "/groups/invite/acmecode123", "acme_org").json()
     assert p["member_count"] == 2
     assert p["mutual_count"] == 1 and p["mutuals"][0]["username"] == "andy"
+
+
+def test_platform_admin_can_join_as_guest(env):
+    inv, joined = _join(env, who="root")
+    assert joined["organization"]["name"] == "Globex"
+    orgs = env.call("GET", "/me/organizations", "root").json()["organizations"]
+    assert [(o["name"], o["role"]) for o in orgs] == [("Globex", "guest")]
+    # Switched into Globex, the admin acts there as a guest.
+    perms = env.call("GET", "/org/me/permissions", "root", org=GLOBEX).json()
+    assert perms["role"]["key"] == "guest"
+    # An organization the admin never joined: header ignored, platform view as before.
+    assert env.call("GET", "/me/organizations", "root", org=INITECH).status_code == 200

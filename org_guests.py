@@ -212,7 +212,18 @@ def apply_org_context(db: Session, user, requested: Optional[str]) -> OrgContext
     home = getattr(user, "organization_id", None)
     ctx = OrgContext(org_id=int(home) if home else None)
     raw = (requested or "").strip()
-    if raw and not getattr(user, "is_admin", False):
+    if raw and getattr(user, "is_admin", False):
+        # Platform admins keep their platform-wide view unless they switch into
+        # an organization they joined as a guest.
+        try:
+            wanted = int(raw)
+        except ValueError:
+            wanted = None
+        m = usable_membership(db, int(user.id), wanted, user) if wanted and wanted != home else None
+        if m is not None:
+            ctx = OrgContext(org_id=wanted, is_guest=True, membership_id=int(m.id),
+                             role_id=m.role_id, grants=normalize_grants(m.grants))
+    elif raw:
         try:
             wanted = int(raw)
         except ValueError:
@@ -1020,15 +1031,16 @@ def install_org_guest_routes(app: FastAPI, get_current_user, get_database_sessio
         return inv
 
     def _accept_block(db: Session, user, inv: OrgGuestInvite) -> Optional[str]:
-        if getattr(user, "is_admin", False):
-            return "Platform admin accounts cannot join organizations as guests"
+        is_platform_admin = bool(getattr(user, "is_admin", False))
         # Organization accounts and org admins may join another organization as
         # guests like any staff member. In the host organization they act in
         # a guest context, where their home admin privileges don't apply
         # (org_privileges._guest_context).
         if getattr(user, "organization_id", None) == inv.organization_id:
             return "You are already a member of this organization"
-        if not getattr(user, "organization_id", None):
+        # Platform admins (admin, super admin) may join as guests too, with or
+        # without a home organization; everyone else needs one.
+        if not getattr(user, "organization_id", None) and not is_platform_admin:
             return "You need a home organization before joining another one"
         if not _org_allows_outbound(db, user.organization_id):
             return "Your organization does not allow joining other organizations"
