@@ -17,6 +17,7 @@ from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 import channels
+from org_guests import active_org_id
 from org_privileges import has_org_privilege, is_org_account
 from database_models import (
     ConferenceParticipant,
@@ -358,7 +359,7 @@ def install_meeting_notes_routes(app: FastAPI, get_current_user, get_database_se
 
 
 def _org(db: Session, user) -> Organization:
-    org_id = getattr(user, "organization_id", None)
+    org_id = active_org_id(user)
     org = db.query(Organization).filter(Organization.id == org_id).first() if org_id else None
     if not org:
         raise HTTPException(status_code=404, detail="Organization not found")

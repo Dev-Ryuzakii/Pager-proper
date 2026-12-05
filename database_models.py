@@ -183,6 +183,9 @@ class Organization(Base):
     created_at = Column(DateTime, default=func.now(), nullable=False)
     # When a meeting recording finishes, queue transcript + notes without an admin click.
     auto_meeting_notes = Column(Boolean, default=False, nullable=False)
+    # Whether this organization's staff may accept guest invites from other
+    # organizations (org_guests.py). While False their guest memberships elsewhere stop working.
+    allow_external_guest_memberships = Column(Boolean, default=True, server_default=text("true"), nullable=True)
 
     users = relationship("User", back_populates="organization", foreign_keys="User.organization_id")
 

@@ -14,6 +14,9 @@ Checked on every request, in this order:
   5. Explicit shares on the item or any folder above it (viewer / editor).
   6. ``visibility == "organization"`` on the item or a folder above gives
      every member viewer.
+Guests from another organization (org_guests.py) follow their Drive grant:
+"none" sees nothing, "shared" only what is shared with them (no
+organization-visible items, no new top-level items), "member" acts as a member.
 The highest role wins. Roles: viewer < editor < owner.
 
 Reading bytes is not covered by any role: downloads and exports need an
@@ -25,6 +28,7 @@ from typing import Optional, Tuple
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from org_guests import active_org_id, guest_grants, normalize_grants, usable_membership
 from org_privileges import has_explicit_org_privilege, is_org_account
 
 from .models import DriveItem, DriveItemPermission
@@ -57,15 +61,34 @@ def drive_org_id(user) -> Optional[int]:
     if is_site_admin(user):
         picked = getattr(user, "_drive_org_id", None)
         return int(picked) if picked else None
-    own = getattr(user, "organization_id", None)
+    own = active_org_id(user)
     return int(own) if own else None
 
 
+def guest_drive_mode(user) -> Optional[str]:
+    """None outside guest context, else the guest's Drive grant."""
+    grants = guest_grants(user)
+    return None if grants is None else grants.get("drive", "none")
+
+
 def same_tenant(user, organization_id: Optional[int]) -> bool:
+    """For the requesting user: the organization the request acts in. For any
+    other user (a share target): a home member, or a guest whose Drive grant is
+    not "none"."""
     if organization_id is not None and is_site_admin(user):
         return True
+    if organization_id is None:
+        return False
+    if getattr(user, "_org_ctx", None) is not None:
+        own = active_org_id(user)
+        return own is not None and int(own) == int(organization_id) and guest_drive_mode(user) != "none"
     own = getattr(user, "organization_id", None)
-    return own is not None and organization_id is not None and int(own) == int(organization_id)
+    if own is not None and int(own) == int(organization_id):
+        return True
+    from sqlalchemy.orm import object_session
+    db = object_session(user)
+    m = usable_membership(db, int(user.id), int(organization_id), user) if db is not None else None
+    return m is not None and normalize_grants(m.grants).get("drive") != "none"
 
 
 def ancestors(db: Session, item: DriveItem):
@@ -94,7 +117,7 @@ def effective_role(db: Session, user, item: Optional[DriveItem]) -> Optional[str
     for node in chain:
         if int(node.owner_id) == uid:
             return "owner"
-        if node.visibility == "organization":
+        if node.visibility == "organization" and guest_drive_mode(user) in (None, "member"):
             role = _best(role, "viewer")
     for perm in db.query(DriveItemPermission).filter(
         DriveItemPermission.item_id.in_(ids), DriveItemPermission.user_id == uid
@@ -120,6 +143,8 @@ def require_item(db: Session, user, item_id: str, need: str = "viewer",
 
 def require_org_member(user) -> int:
     org_id = drive_org_id(user)
+    if org_id and guest_drive_mode(user) == "none":
+        raise HTTPException(status_code=403, detail="Guests in this organization cannot use Drive")
     if not org_id:
         if is_site_admin(user):
             raise HTTPException(status_code=400, detail="Choose an organization (X-Drive-Organization header)")

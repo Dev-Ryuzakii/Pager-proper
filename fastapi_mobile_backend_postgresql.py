@@ -92,6 +92,8 @@ import self_dm
 import live_captions  # defines its tables on Base, so import before create_all
 import login_approval  # same: the login_requests table
 import reminders  # reminders table
+import org_guests  # cross-organization guest memberships and the active-org context
+from org_guests import active_org_id as _active_org_id, can_reach as _can_reach
 import org_roles  # roles, group policies, contact matches
 import whiteboards  # standalone org/group whiteboards
 import ai_agents  # AI page conversations and agent runs
@@ -203,16 +205,17 @@ def _username_from_email(db: Session, email: str) -> str:
     return candidate
 
 
-def _same_organization(actor: User, target: User) -> bool:
-    """Admins are platform operators; regular accounts are tenant isolated."""
-    if bool(getattr(actor, "is_admin", False)):
-        return True
-    actor_org = getattr(actor, "organization_id", None)
-    return actor_org is not None and actor_org == getattr(target, "organization_id", None)
+def _same_organization(actor: User, target: User, kind: str = "see") -> bool:
+    """Admins are platform operators; regular accounts are tenant isolated.
+
+    Tenant = the organization the actor's request acts in (home, or a host
+    organization they are a guest in), with guest scopes applied both ways.
+    kind: "see", "dm" (messages and media) or "call". See org_guests.can_reach."""
+    return _can_reach(actor, target, kind)
 
 
-def _require_same_organization(actor: User, target: User) -> None:
-    if not _same_organization(actor, target):
+def _require_same_organization(actor: User, target: User, kind: str = "see") -> None:
+    if not _same_organization(actor, target, kind):
         # Deliberately indistinguishable from a missing account to avoid tenant
         # enumeration.
         raise HTTPException(status_code=404, detail="User not found")
@@ -1766,7 +1769,7 @@ class MessageService:
         """Send a message to a specific user by username"""
         sender = db.query(User).filter(User.id == sender_id, User.is_active == True).first()
         recipient = db.query(User).filter(User.username == recipient_username, User.is_active == True).first()
-        if not sender or not recipient or not _same_organization(sender, recipient):
+        if not sender or not recipient or not _same_organization(sender, recipient, "dm"):
             raise HTTPException(status_code=404, detail="Recipient not found")
 
         decoy_text = _server_decoy(
@@ -1973,15 +1976,19 @@ class GroupService:
         """Create a new group and add initial members. Any user can do this —
         the creator becomes the group's first admin."""
         creator = db.query(User).filter(User.id == creator_id, User.is_active == True).first()
-        if not creator or (not creator.organization_id and not creator.is_admin):
+        if not creator or (not _active_org_id(creator) and not creator.is_admin):
             raise HTTPException(status_code=403, detail="An organization membership is required")
+        guest = org_guests.guest_grants(creator)
+        if guest is not None and not guest["groups"].get("create"):
+            raise HTTPException(status_code=403, detail="Guests in this organization cannot create groups")
         requested_members = []
         for username in member_usernames:
             member_user = db.query(User).filter(User.username == username, User.is_active == True).first()
             if not member_user or not _same_organization(creator, member_user):
                 raise HTTPException(status_code=404, detail=f"User not found: {username}")
             requested_members.append(member_user)
-        group = Group(name=name, description=description, created_by=creator_id, disappear_after_hours=disappear_after_hours)
+        group = Group(name=name, description=description, created_by=creator_id, disappear_after_hours=disappear_after_hours,
+                      organization_id=_active_org_id(creator))
         db.add(group)
         db.commit()
         db.refresh(group)
@@ -2136,11 +2143,14 @@ class GroupService:
             
         if member_usernames is not None:
             creator = db.query(User).filter(User.id == group.created_by).first()
-            organization_id = getattr(creator, "organization_id", None)
+            organization_id = group.organization_id or getattr(creator, "organization_id", None)
             resolved_members = []
             for username in member_usernames:
                 user = db.query(User).filter(User.username == username, User.is_active == True).first()
-                if not user or organization_id is None or user.organization_id != organization_id:
+                in_org = user is not None and organization_id is not None and (
+                    user.organization_id == organization_id
+                    or org_guests.usable_membership(db, int(user.id), int(organization_id), user) is not None)
+                if not in_org:
                     raise HTTPException(status_code=404, detail=f"User not found in this organization: {username}")
                 resolved_members.append(user)
             # Sync members: remove existing, add new list
@@ -2338,7 +2348,7 @@ class MediaService:
         # Get recipient by username
         recipient = db.query(User).filter(User.username == recipient_username, User.is_active == True).first()
         sender = db.query(User).filter(User.id == sender_id, User.is_active == True).first()
-        if not recipient or not sender or not _same_organization(sender, recipient):
+        if not recipient or not sender or not _same_organization(sender, recipient, "dm"):
             raise HTTPException(status_code=404, detail="Recipient not found")
         
         # Generate unique media ID
@@ -2417,7 +2427,7 @@ class MediaService:
         # Get recipient by username
         recipient = db.query(User).filter(User.username == recipient_username, User.is_active == True).first()
         sender = db.query(User).filter(User.id == sender_id, User.is_active == True).first()
-        if not recipient or not sender or not _same_organization(sender, recipient):
+        if not recipient or not sender or not _same_organization(sender, recipient, "dm"):
             raise HTTPException(status_code=404, detail="Recipient not found")
         
         # Generate unique media ID
@@ -2505,7 +2515,7 @@ class MediaService:
         # Get recipient by username
         recipient = db.query(User).filter(User.username == recipient_username, User.is_active == True).first()
         sender = db.query(User).filter(User.id == sender_id, User.is_active == True).first()
-        if not recipient or not sender or not _same_organization(sender, recipient):
+        if not recipient or not sender or not _same_organization(sender, recipient, "dm"):
             raise HTTPException(status_code=404, detail="Recipient not found")
         
         # Generate unique media ID
@@ -2807,7 +2817,7 @@ class CallService:
         """Create a new call record and notify the recipient"""
         recipient = db.query(User).filter(User.username == recipient_username, User.is_active == True).first()
         caller = db.query(User).filter(User.id == caller_id, User.is_active == True).first()
-        if not recipient or not caller or not _same_organization(caller, recipient):
+        if not recipient or not caller or not _same_organization(caller, recipient, "call"):
             raise HTTPException(status_code=404, detail="Recipient not found")
         
         if recipient.id == caller_id:
@@ -5510,6 +5520,7 @@ class ConnectionManager:
         conns = self._connections.get(user_id)
         if not conns:
             return False
+        data = org_guests.tag_event(user_id, data)
         payload = json.dumps(data, default=str)
         dead = []
         sent = False
@@ -5535,6 +5546,7 @@ class ConnectionManager:
             if strict:
                 return False
             return await self.send_to_user(user_id, data)
+        data = org_guests.tag_event(user_id, data)
         payload = json.dumps(data, default=str)
         try:
             await ws.send_text(payload)
@@ -5579,7 +5591,7 @@ class ConnectionManager:
         """Send typing status to the recipient."""
         recipient = db.query(User).filter(User.username == recipient_username, User.is_active == True).first()
         sender = db.query(User).filter(User.id == sender_id, User.is_active == True).first()
-        if not recipient or not sender or not _same_organization(sender, recipient):
+        if not recipient or not sender or not org_guests.reachable_in_any_org(db, sender, recipient, "dm"):
             return
         sender_username = self._usernames.get(sender_id, "Unknown")
         await self.send_to_user(recipient.id, {
@@ -5665,11 +5677,14 @@ async def _user_for_session_token(db: Session, token: str) -> User:
         )
 
 
-async def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security),
+async def get_current_user(request: Request,
+                          credentials: HTTPAuthorizationCredentials = Depends(security),
                           db: Session = Depends(get_database_session)) -> User:
-    """Get current authenticated user"""
+    """Get current authenticated user, with the organization this request acts in
+    (X-Dilarion-Org header; home when absent; 403 without a usable guest membership)."""
     user = await _user_for_session_token(db, credentials.credentials)
     set_watch_user(getattr(user, "username", None))
+    org_guests.apply_org_context(db, user, request.headers.get(org_guests.ORG_HEADER))
     return user
 
 
@@ -5723,7 +5738,8 @@ async def get_admin_user(credentials: HTTPAuthorizationCredentials = Depends(sec
                         db: Session = Depends(get_database_session)) -> User:
     """Get current authenticated admin user"""
     try:
-        user = await get_current_user(credentials, db)
+        user = await _user_for_session_token(db, credentials.credentials)
+        set_watch_user(getattr(user, "username", None))
         if not user.is_admin:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -6000,7 +6016,7 @@ async def websocket_chat(
                             recipient = op_db.query(User).filter(
                                 User.username == recipient_username, User.is_active == True
                             ).first()
-                            if recipient and not _same_organization(user, recipient):
+                            if recipient and not org_guests.reachable_in_any_org(op_db, user, recipient, "call"):
                                 recipient = None
                         finally:
                             if op_db:
@@ -6715,7 +6731,7 @@ class OrgBroadcast(BaseModel):
 
 
 def _require_org_context(current_user) -> int:
-    org_id = getattr(current_user, "organization_id", None)
+    org_id = _active_org_id(current_user)
     if not org_id:
         raise HTTPException(status_code=403, detail="Your account is not attached to an organization")
     return int(org_id)
@@ -6826,8 +6842,10 @@ async def organization_broadcast(
     db.commit()
     db.refresh(ann)
 
+    # Members, plus guests whose access includes receiving broadcasts.
+    guest_ids = org_guests.broadcast_recipient_ids(db, org_id)
     members = db.query(User).filter(
-        User.organization_id == org_id,
+        or_(User.organization_id == org_id, User.id.in_(guest_ids or [-1])),
         User.organization_role != "viewer",
         User.is_active == True,
         User.id != current_user.id,
@@ -6837,6 +6855,7 @@ async def organization_broadcast(
         "type": "org_broadcast",
         "data": {
             "id": int(ann.id),
+            "organization_id": org_id,
             "title": ann.title,
             "message": ann.body,
             "from": sender_name,
@@ -6873,8 +6892,10 @@ async def list_organization_broadcasts(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_database_session),
 ):
-    """Recent official announcements for the caller's organization."""
+    """Recent official announcements for the caller's active organization."""
     org_id = _require_org_context(current_user)
+    if not org_guests.guest_allows(current_user, "broadcast_receive"):
+        return {"broadcasts": [], "count": 0}
     rows = db.query(OrgAnnouncement).filter(
         OrgAnnouncement.organization_id == org_id,
     ).order_by(OrgAnnouncement.created_at.desc()).limit(100).all()
@@ -6999,6 +7020,7 @@ async def admin_list_organizations(
         OrganizationAccessRequest.organization_id.isnot(None)
     ).order_by(OrganizationAccessRequest.submitted_at.asc()).all():
         latest_request[int(row.organization_id)] = row
+    guests = org_guests.guest_counts(db)
     return [{
         "id": int(org.id),
         "name": org.name,
@@ -7011,6 +7033,9 @@ async def admin_list_organizations(
         "has_portal_account": db.query(User.id).filter(User.organization_id == org.id, User.organization_role == "viewer").first() is not None,
         "request_id": int(latest_request[int(org.id)].id) if int(org.id) in latest_request else None,
         "request_status": latest_request[int(org.id)].status if int(org.id) in latest_request else None,
+        "guest_count": guests.get(int(org.id), {}).get("guests", 0),
+        "outbound_guest_count": guests.get(int(org.id), {}).get("outbound", 0),
+        "allow_external_guest_memberships": org.allow_external_guest_memberships is not False,
     } for org in organizations]
 
 
@@ -8407,7 +8432,7 @@ async def conference_invite(
         raise HTTPException(status_code=404, detail="Conference not found or ended")
 
     invitee = db.query(User).filter(User.username == invitee_username, User.is_active == True).first()
-    if not invitee:
+    if not invitee or not _same_organization(current_user, invitee, "call"):
         raise HTTPException(status_code=404, detail="User not found")
 
     invitee_id = int(getattr(invitee, 'id'))
@@ -9737,6 +9762,13 @@ async def create_meeting(
 ):
     creator_id = int(getattr(current_user, 'id', 0))
     join_code = uuid.uuid4().hex[:8].upper()
+    org_guests.require_guest_grant(current_user, "start_meetings", "schedule meetings")
+    if payload.group_id:
+        g = db.query(Group).filter(Group.id == payload.group_id).first()
+        is_member = g is not None and db.query(GroupMember).filter(
+            GroupMember.group_id == g.id, GroupMember.user_id == creator_id).first() is not None
+        if not g or not (is_member or current_user.is_admin) or not channels.in_active_org(current_user, g.organization_id):
+            raise HTTPException(status_code=404, detail="Group not found")
 
     meeting = Meeting(
         creator_id=creator_id,
@@ -9761,7 +9793,8 @@ async def create_meeting(
     if payload.invitee_usernames:
         for uname in payload.invitee_usernames:
             u = db.query(User).filter(User.username == uname, User.is_active == True).first()
-            if u:
+            # Only people the creator can call in the organization on screen.
+            if u and _same_organization(current_user, u, "call"):
                 invitee_ids.add(int(u.id))
     invitee_ids.discard(creator_id)  # creator is added separately below, avoid a duplicate row
 
@@ -10627,7 +10660,7 @@ async def create_task(
     # the organization granted "assign_tasks" (and the org account) may assign
     # to anyone in their own organization, site-admin-style but org-scoped.
     can_assign_org = _has_org_privilege(current_user, "assign_tasks")
-    actor_org_id = getattr(current_user, "organization_id", None)
+    actor_org_id = _active_org_id(current_user)
     self_only = False
     if payload.group_id:
         if not (is_site_admin or _is_group_admin(db, payload.group_id, user_id)):
@@ -10693,7 +10726,7 @@ async def create_task(
                 continue
             # An org assigner (not a site admin) is confined to its own org.
             if can_assign_org and not is_site_admin and not self_only:
-                if getattr(u, "organization_id", None) != actor_org_id:
+                if actor_org_id not in (u.organization_id,) and not org_guests.usable_membership(db, int(u.id), int(actor_org_id or 0), u):
                     skipped.append({"username": uname, "reason": "Not in your organization"})
                     continue
             db.add(TaskAssignee(task_id=task.id, user_id=u.id))
@@ -10731,7 +10764,7 @@ async def add_task_assignees(
     user_id = int(getattr(current_user, 'id', 0))
     is_site_admin = bool(getattr(current_user, 'is_admin', False))
     can_assign_org = _has_org_privilege(current_user, "assign_tasks")
-    actor_org_id = getattr(current_user, "organization_id", None)
+    actor_org_id = _active_org_id(current_user)
 
     task = db.query(Task).filter(Task.id == task_id).first()
     if not task:
@@ -10781,7 +10814,7 @@ async def add_task_assignees(
             skipped.append({"username": uname, "reason": "Not a member of this group"})
             continue
         if can_assign_org and not is_site_admin and not is_creator and not is_grp_admin:
-            if getattr(u, "organization_id", None) != actor_org_id:
+            if actor_org_id not in (u.organization_id,) and not org_guests.usable_membership(db, int(u.id), int(actor_org_id or 0), u):
                 skipped.append({"username": uname, "reason": "Not in your organization"})
                 continue
         if task.is_breakout:
@@ -11817,7 +11850,8 @@ async def conference_mute_participant(
     target_user_id = int(target.id)
     # A call moderator (not the host) may only act within their own org.
     if not is_host and not getattr(current_user, "is_admin", False):
-        if getattr(target, "organization_id", None) != getattr(current_user, "organization_id", None):
+        org_id = _active_org_id(current_user)
+        if target.organization_id != org_id and not org_guests.usable_membership(db, target_user_id, int(org_id or 0), target):
             raise HTTPException(status_code=403, detail="That participant is not in your organization")
 
     participant = db.query(ConferenceParticipant).filter(
@@ -11885,12 +11919,25 @@ async def get_inbox(current_user: User = Depends(get_current_user),
         messages = MessageService.get_user_messages(db, user_id)
         
         result = []
+        reach: Dict[int, bool] = {}
+        group_ok: Dict[int, bool] = {}
         for msg in messages:
             sender = db.query(User).filter(User.id == msg.sender_id).first()
             recipient = db.query(User).filter(User.id == msg.recipient_id).first()
             other = recipient if msg.sender_id == user_id else sender
-            if other and not _same_organization(current_user, other):
-                continue
+            if getattr(msg, "group_id", None):
+                # Group messages follow the group's organization (the active one only).
+                gid = int(msg.group_id)
+                if gid not in group_ok:
+                    g = db.query(Group).filter(Group.id == gid).first()
+                    group_ok[gid] = bool(g) and channels.in_active_org(current_user, g.organization_id)
+                if not group_ok[gid]:
+                    continue
+            elif other:
+                if other.id not in reach:
+                    reach[other.id] = _same_organization(current_user, other)
+                if not reach[other.id]:
+                    continue
             result.append({
                 "id": int(getattr(msg, 'id', 0)),
                 "sender": str(getattr(sender, 'username', '')) if sender else "unknown",
@@ -12101,16 +12148,25 @@ async def get_conversations(
 @app.get("/users")
 async def get_users(current_user: User = Depends(get_current_user),
                    db: Session = Depends(get_database_session)):
-    """Get users in the caller's organization only."""
+    """Get users in the caller's active organization only: its members plus
+    guests, with guest scopes applied both ways (org_guests.visible_people_query)."""
     try:
-        organization_id = getattr(current_user, "organization_id", None)
+        organization_id = _active_org_id(current_user)
         if not organization_id and not bool(getattr(current_user, "is_admin", False)):
             return []
-        users = UserService.get_all_users(db, None if current_user.is_admin else organization_id)
-        
+        if current_user.is_admin:
+            users = UserService.get_all_users(db, None)
+        else:
+            users = org_guests.visible_people_query(
+                db, current_user, db.query(User).filter(User.is_active == True)).all()
+        org_names = {o.id: o.name for o in db.query(Organization.id, Organization.name).all()} if organization_id else {}
+
         result = []
         for user in users:
+            guest_here = bool(organization_id and user.organization_id != organization_id and not current_user.is_admin)
             result.append({
+                "is_guest": guest_here,
+                "home_organization": org_names.get(user.organization_id) if guest_here else None,
                 "username": str(getattr(user, "username", "")),
                 "is_active": bool(getattr(user, "is_active", True)),
                 "availability_status": str(getattr(user, "availability_status", None) or "available"),
@@ -12222,7 +12278,8 @@ async def get_groups(
     try:
         user_id = int(getattr(current_user, 'id', 0))
         groups = GroupService.get_user_groups(db, user_id)
-        groups = [g for g in groups if (getattr(g, "kind", None) or "group") != "channel"]
+        groups = [g for g in groups if (getattr(g, "kind", None) or "group") != "channel"
+                  and channels.in_active_org(current_user, g.organization_id)]
         return [_group_dict(db, g, user_id) for g in groups]
     except Exception as e:
         logger.error(f"Get groups error: {e}")
@@ -12396,9 +12453,17 @@ def _group_by_invite(db: Session, code: str) -> Group:
 
 
 def _require_group_organization(db: Session, group: Group, user: User) -> None:
-    creator = db.query(User).filter(User.id == group.created_by).first()
-    if not creator or not _same_organization(user, creator):
-        raise HTTPException(status_code=404, detail="Invite link is invalid or has been reset")
+    if group.organization_id is not None:
+        if not user.is_admin and group.organization_id != _active_org_id(user):
+            raise HTTPException(status_code=404, detail="Invite link is invalid or has been reset")
+    else:  # legacy groups without an organization: go by the creator's
+        creator = db.query(User).filter(User.id == group.created_by).first()
+        if not creator or not _same_organization(user, creator):
+            raise HTTPException(status_code=404, detail="Invite link is invalid or has been reset")
+    grants = org_guests.guest_grants(user)
+    if grants is not None and int(group.id) not in grants["groups"]["group_ids"]:
+        # Guests join only the groups their host organization picked for them.
+        raise HTTPException(status_code=403, detail="Guests can only join the groups their access includes")
 
 
 @app.get("/groups/invite/{code:path}")
@@ -13996,6 +14061,8 @@ async def _notify_users(user_ids, payload):
 install_channel_routes(app, get_current_user, get_database_session, _audit, _notify_users, deliver_group_message)
 reminders.install_reminder_routes(app, get_current_user, get_database_session)
 org_roles.install_org_role_routes(app, get_current_user, get_database_session, _audit)
+org_guests.install_org_guest_routes(app, get_current_user, get_database_session, _audit, _notify_users,
+                                    get_admin_user=get_admin_user)
 whiteboards.install_whiteboard_routes(app, get_current_user, get_database_session, _notify_users)
 ai_agents.install_ai_routes(app, get_current_user, get_database_session, _notify_users)
 drive.install_drive_routes(app, get_current_user, get_database_session, _audit, _notify_users)
@@ -14096,12 +14163,9 @@ async def set_my_bio(
     current_user.bio = text
     db.commit()
     # Open chat headers update live; same audience as availability changes.
-    org_id = getattr(current_user, "organization_id", None)
-    query = db.query(User).filter(User.is_active == True, User.id != current_user.id)
-    if org_id:
-        query = query.filter(User.organization_id == org_id)
-    for contact in query.all():
-        await ws_manager.send_to_user(contact.id, {
+    # Everyone who can see this person in an organization they share.
+    for contact_id in org_guests.audience_ids(db, current_user):
+        await ws_manager.send_to_user(contact_id, {
             "type": "profile_updated",
             "data": {"username": str(current_user.username), "bio": text, "job_title": getattr(current_user, "job_title", None)},
         })
@@ -14127,8 +14191,9 @@ async def set_availability_status(
     # Best-effort broadcast so open chats update live instead of only on next
     # contact-list refresh — matches the existing presence push pattern.
     username = str(getattr(current_user, 'username', ''))
-    for contact in db.query(User).filter(User.is_active == True, User.id != current_user.id).all():
-        await ws_manager.send_to_user(contact.id, {
+    # Only people who share an organization with this user (and may see them).
+    for contact_id in org_guests.audience_ids(db, current_user):
+        await ws_manager.send_to_user(contact_id, {
             "type": "availability_changed",
             "data": {"username": username, "availability_status": payload.availability_status, "status_text": payload.status_text},
         })
@@ -14189,9 +14254,9 @@ async def unified_search(
     user_id = int(getattr(current_user, 'id', 0))
     term = q.strip()
     like = f"%{term.lower()}%"
-    org_id = getattr(current_user, "organization_id", None)
+    org_id = _active_org_id(current_user)
 
-    # People — same org (or all, if the caller has no org), active, not self.
+    # People in the active organization (members and in-scope guests), active, not self.
     people_q = db.query(User).filter(
         User.is_active == True,
         User.id != user_id,
@@ -14202,12 +14267,14 @@ async def unified_search(
             func.lower(func.coalesce(User.department, "")).like(like),
         ),
     )
-    if org_id:
-        people_q = people_q.filter(User.organization_id == org_id)
+    if not current_user.is_admin:
+        people_q = org_guests.visible_people_query(db, current_user, people_q)
+    # A guest's department belongs to their home organization: never shown here.
     people = [{
         "username": u.username,
         "full_name": u.full_name,
-        "department": u.department,
+        "department": u.department if (current_user.is_admin or u.organization_id == org_id) else None,
+        "is_guest": bool(org_id and u.organization_id != org_id and not current_user.is_admin),
         "availability_status": u.availability_status,
     } for u in people_q.limit(limit).all()]
 
@@ -14220,11 +14287,35 @@ async def unified_search(
             or_(func.lower(Group.name).like(like), func.lower(func.coalesce(Group.description, "")).like(like)),
         ).limit(limit).all():
             member_count = db.query(GroupMember).filter(GroupMember.group_id == g.id).count()
-            if (getattr(g, "kind", None) or "group") == "channel":
+            if (getattr(g, "kind", None) or "group") == "channel" or not channels.in_active_org(current_user, g.organization_id):
                 continue
             groups.append({"id": int(g.id), "name": g.name, "description": g.description, "member_count": member_count})
 
-    # Files the caller sent or received, matched by filename.
+    # Files the caller sent or received, matched by filename, from chats that
+    # belong to the organization on screen (a group in it, or a person reachable in it).
+    media_rows = db.query(Media).filter(
+        or_(Media.sender_id == user_id, Media.recipient_id == user_id),
+        func.lower(Media.filename).like(like),
+        or_(Media.expires_at.is_(None), Media.expires_at > datetime.now(timezone.utc).replace(tzinfo=None)),
+    ).order_by(Media.uploaded_at.desc()).limit(limit * 3).all()
+    shown_media = []
+    seen_ok: Dict[Any, bool] = {}
+    for m in media_rows:
+        if m.group_id:
+            key = ("g", m.group_id)
+            if key not in seen_ok:
+                g = db.query(Group).filter(Group.id == m.group_id).first()
+                seen_ok[key] = bool(g) and channels.in_active_org(current_user, g.organization_id)
+        else:
+            other_id = m.recipient_id if m.sender_id == user_id else m.sender_id
+            key = ("u", other_id)
+            if key not in seen_ok:
+                other = db.query(User).filter(User.id == other_id).first() if other_id else None
+                seen_ok[key] = other is None or other_id == user_id or _same_organization(current_user, other)
+        if seen_ok[key]:
+            shown_media.append(m)
+        if len(shown_media) >= limit:
+            break
     files = [{
         "media_id": m.media_id,
         "filename": m.filename,
@@ -14233,11 +14324,7 @@ async def unified_search(
         "file_size": m.file_size,
         "group_id": m.group_id,
         "created_at": _iso(m.uploaded_at),
-    } for m in db.query(Media).filter(
-        or_(Media.sender_id == user_id, Media.recipient_id == user_id),
-        func.lower(Media.filename).like(like),
-        or_(Media.expires_at.is_(None), Media.expires_at > datetime.now(timezone.utc).replace(tzinfo=None)),
-    ).order_by(Media.uploaded_at.desc()).limit(limit).all()]
+    } for m in shown_media]
 
     return {
         "query": term,

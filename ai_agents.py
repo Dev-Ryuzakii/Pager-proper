@@ -36,6 +36,7 @@ import reminders as reminders_mod
 import whiteboards as wb_mod
 from copilot_ollama import _ollama_generate
 from database_models import Base, GroupMember, Task, TaskAssignee, User
+from org_guests import active_org_id, visible_people_query
 from org_roles import has_permission, is_site_admin, resolve_org
 
 logger = logging.getLogger(__name__)
@@ -280,13 +281,13 @@ class AgentContext:
         self.user = user
         self.run = run
         self.notify = notify
-        self.org_id = getattr(user, "organization_id", None)
+        self.org_id = active_org_id(user)
         self.unscoped = is_site_admin(user)  # Dilarion admins reach every organization
         self.zone = user_zone(db, user.id)
 
     def people(self):
         q = self.db.query(User).filter(User.is_active == True)  # noqa: E712
-        return q if self.unscoped else q.filter(User.organization_id == self.org_id)
+        return q if self.unscoped else visible_people_query(self.db, self.user, q)
 
     def board_org(self) -> int:
         return resolve_org(self.db, self.user)
@@ -415,7 +416,7 @@ TOOL_FUNCS = {
 async def plan_run(db: Session, user: User, run: AiAgentRun) -> None:
     roster_q = db.query(User.username, User.full_name).filter(User.is_active == True)  # noqa: E712
     if not is_site_admin(user):
-        roster_q = roster_q.filter(User.organization_id == user.organization_id)
+        roster_q = visible_people_query(db, user, roster_q)
     members = roster_q.limit(200).all()
     roster = "\n".join(f"- {m.username} ({m.full_name or ''})" for m in members)
     zone = user_zone(db, user.id)
@@ -564,7 +565,7 @@ def install_ai_routes(app: FastAPI, get_current_user, get_database_session, noti
                 raise HTTPException(status_code=403, detail="Your role cannot send agents on someone else's behalf")
             tq = db.query(User).filter(User.id == body.for_user_id)
             if not is_site_admin(user):
-                tq = tq.filter(User.organization_id == user.organization_id)
+                tq = tq.filter(User.organization_id == active_org_id(user))
             target = tq.first()
             if not target:
                 raise HTTPException(status_code=404, detail="Member not found in your organization")
