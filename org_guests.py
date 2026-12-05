@@ -1021,9 +1021,10 @@ def install_org_guest_routes(app: FastAPI, get_current_user, get_database_sessio
     def _accept_block(db: Session, user, inv: OrgGuestInvite) -> Optional[str]:
         if getattr(user, "is_admin", False):
             return "Platform admin accounts cannot join organizations as guests"
-        from org_privileges import is_org_account
-        if is_org_account(user) or getattr(user, "organization_role", None) == "viewer":
-            return "Organization accounts cannot join other organizations"
+        # Organization accounts and org admins may join another organization as
+        # guests like any staff member. In the host organization they act in
+        # a guest context, where their home admin privileges don't apply
+        # (org_privileges._guest_context).
         if getattr(user, "organization_id", None) == inv.organization_id:
             return "You are already a member of this organization"
         if not getattr(user, "organization_id", None):
