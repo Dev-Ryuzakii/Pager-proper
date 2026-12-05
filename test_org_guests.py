@@ -145,7 +145,58 @@ def test_only_host_admins_create_invites(env):
         row = db.query(OrgGuestInvite).filter(OrgGuestInvite.id == inv["id"]).first()
         assert row.token_hash != inv["token"]  # only the hash is stored
     listed = env.call("GET", "/organization/guest-invites", "globex_org").json()["invites"]
-    assert "token" not in listed[0]
+    # Admins can copy the link again from the list; nobody else can list.
+    assert listed[0]["web_link"] == inv["web_link"] and listed[0]["link_available"] is True
+    assert env.call("GET", "/organization/guest-invites", "bob").status_code == 403
+
+
+def test_review_and_edit_invite(env):
+    inv = _invite(env, label="Consultant", max_uses=1)
+    got = env.call("GET", f"/organization/guest-invites/{inv['id']}", "globex_org")
+    assert got.status_code == 200 and got.json()["web_link"] == inv["web_link"]
+    assert env.call("GET", f"/organization/guest-invites/{inv['id']}", "bob").status_code == 403
+    assert env.call("GET", f"/organization/guest-invites/{inv['id']}", "acme_org").status_code == 404
+
+    r = env.call("PATCH", f"/organization/guest-invites/{inv['id']}", "globex_org", json={
+        "label": "Consultants", "max_uses": 5, "expires_in_hours": None,
+        "target_email": "Alice@Example.test",
+        "grants": {"directory": {"mode": "everyone"}, "groups": {"group_ids": []}, "drive": "none"},
+        "membership_days": 30,
+    })
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["label"] == "Consultants" and body["max_uses"] == 5 and body["expires_at"] is None
+    assert body["target_email"] == "alice@example.test" and body["membership_days"] == 30
+    assert body["grants"]["directory"]["mode"] == "everyone"
+    assert body["web_link"] == inv["web_link"]  # same link after editing
+    # Untouched fields stay as they were.
+    r = env.call("PATCH", f"/organization/guest-invites/{inv['id']}", "globex_org", json={"label": "X"})
+    assert r.json()["max_uses"] == 5 and r.json()["target_email"] == "alice@example.test"
+
+    # The edited invite works with its new settings (alice now matches the email lock).
+    assert env.call("POST", f"/guest-invites/{inv['token']}/accept", "alice").status_code == 200
+    # Can't lower the limit below what's been used, or edit after revoking.
+    assert env.call("PATCH", f"/organization/guest-invites/{inv['id']}", "globex_org", json={"max_uses": 1}).status_code == 200
+    env.call("DELETE", f"/organization/guest-invites/{inv['id']}", "globex_org")
+    assert env.call("PATCH", f"/organization/guest-invites/{inv['id']}", "globex_org", json={"label": "Y"}).status_code == 409
+    assert env.call("PATCH", f"/organization/guest-invites/{inv['id']}", "bob", json={"label": "Y"}).status_code == 403
+
+
+def test_cannot_lower_invite_limit_below_uses(env):
+    inv = _invite(env, max_uses=3)
+    assert env.call("POST", f"/guest-invites/{inv['token']}/accept", "alice").status_code == 200
+    assert env.call("POST", f"/guest-invites/{inv['token']}/accept", "carl").status_code == 200
+    r = env.call("PATCH", f"/organization/guest-invites/{inv['id']}", "globex_org", json={"max_uses": 1})
+    assert r.status_code == 400
+
+
+def test_old_invites_show_link_unavailable(env):
+    inv = _invite(env)
+    with env.Session() as db:
+        db.query(OrgGuestInvite).filter(OrgGuestInvite.id == inv["id"]).update({"token": None})
+        db.commit()
+    listed = env.call("GET", "/organization/guest-invites", "globex_org").json()["invites"]
+    assert listed[0]["link_available"] is False and listed[0]["web_link"] is None
 
 
 def test_accept_shows_both_orgs_and_single_use(env):

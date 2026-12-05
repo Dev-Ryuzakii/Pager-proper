@@ -77,6 +77,9 @@ class OrgGuestInvite(Base):
     id = Column(Integer, primary_key=True, index=True)
     organization_id = Column(Integer, ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False, index=True)
     token_hash = Column(String(64), unique=True, index=True, nullable=False)
+    # The link's token, so the host's admins can copy the link again later.
+    # Invites made before this column existed only have the hash (link_available false).
+    token = Column(String(64), nullable=True)
     created_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     label = Column(String(120), nullable=True)
     max_uses = Column(Integer, nullable=True)  # null = unlimited
@@ -676,6 +679,19 @@ class InviteCreate(BaseModel):
     membership_days: Optional[int] = Field(None, ge=1, le=3650)
 
 
+class InviteUpdate(BaseModel):
+    """Only the fields sent change. expires_in_hours counts from now; null
+    means the invite never expires. max_uses null means unlimited."""
+    label: Optional[str] = Field(None, max_length=120)
+    max_uses: Optional[int] = Field(None, ge=1, le=10000)
+    expires_in_hours: Optional[int] = Field(None, ge=1, le=24 * 365)
+    target_email: Optional[str] = Field(None, max_length=255)
+    target_phone: Optional[str] = Field(None, max_length=20)
+    role_id: Optional[int] = None
+    grants: Optional[dict] = None
+    membership_days: Optional[int] = Field(None, ge=1, le=3650)
+
+
 class GuestUpdate(BaseModel):
     role_id: Optional[int] = None
     grants: Optional[dict] = None
@@ -711,6 +727,12 @@ def install_org_guest_routes(app: FastAPI, get_current_user, get_database_sessio
             raise HTTPException(status_code=403, detail="Your account is not attached to an organization")
         return int(org_id)
 
+    def _host_invite(db: Session, org_id: int, invite_id: int) -> OrgGuestInvite:
+        inv = db.query(OrgGuestInvite).filter(OrgGuestInvite.id == invite_id, OrgGuestInvite.organization_id == org_id).first()
+        if not inv:
+            raise HTTPException(status_code=404, detail="Invite not found")
+        return inv
+
     def _guest_role(db: Session, org_id: int, role_id: Optional[int]) -> OrgRole:
         roles = ensure_builtin_roles(db, org_id)
         if role_id is None:
@@ -738,6 +760,10 @@ def install_org_guest_routes(app: FastAPI, get_current_user, get_database_sessio
             "role": {"id": role.id, "name": role.name} if role else None,
             "grants": normalize_grants(inv.grants), "membership_days": inv.membership_days,
             "created_at": inv.created_at.isoformat() if inv.created_at else None,
+            # Only the host's admins see these (every route using this checks _require_admin).
+            "link_available": bool(inv.token),
+            "link": f"{INVITE_LINK_PREFIX}{inv.token}" if inv.token else None,
+            "web_link": f"{INVITE_WEB_BASE}/{inv.token}" if inv.token else None,
         }
 
     def _guest_dict(m: OrgGuestMembership, db: Session) -> dict:
@@ -793,7 +819,7 @@ def install_org_guest_routes(app: FastAPI, get_current_user, get_database_sessio
         grants = validate_grants(db, org_id, body.grants)
         token = secrets.token_urlsafe(24)
         inv = OrgGuestInvite(
-            organization_id=org_id, token_hash=_hash(token), created_by_id=int(current_user.id),
+            organization_id=org_id, token_hash=_hash(token), token=token, created_by_id=int(current_user.id),
             label=(body.label or "").strip() or None, max_uses=body.max_uses,
             expires_at=_now() + timedelta(hours=body.expires_in_hours) if body.expires_in_hours else None,
             target_email=(body.target_email or "").strip().lower() or None,
@@ -805,10 +831,48 @@ def install_org_guest_routes(app: FastAPI, get_current_user, get_database_sessio
         audit(db, int(current_user.id), "org_guest_invite_created", f"Guest invite {inv.id} for organization {org_id}")
         db.commit()
         out = _invite_dict(inv, db)
-        out["token"] = token  # shown once; only the hash is stored
-        out["link"] = f"{INVITE_LINK_PREFIX}{token}"
-        out["web_link"] = f"{INVITE_WEB_BASE}/{token}"
+        out["token"] = token
         return out
+
+    @app.get("/organization/guest-invites/{invite_id}")
+    async def get_invite(invite_id: int, current_user=Depends(get_current_user),
+                         db: Session = Depends(get_database_session)):
+        org_id = _require_admin(db, current_user)
+        return _invite_dict(_host_invite(db, org_id, invite_id), db)
+
+    @app.patch("/organization/guest-invites/{invite_id}")
+    async def update_invite(invite_id: int, body: InviteUpdate, current_user=Depends(get_current_user),
+                            db: Session = Depends(get_database_session)):
+        """Change an invite's settings. The link stays the same; people who
+        already accepted keep their own membership settings (edit those under
+        Guests)."""
+        org_id = _require_admin(db, current_user)
+        inv = _host_invite(db, org_id, invite_id)
+        if inv.revoked_at is not None:
+            raise HTTPException(status_code=409, detail="This invite was revoked. Create a new one instead.")
+        sent = body.model_fields_set
+        if "label" in sent:
+            inv.label = (body.label or "").strip() or None
+        if "max_uses" in sent:
+            if body.max_uses is not None and body.max_uses < (inv.use_count or 0):
+                raise HTTPException(status_code=400, detail=f"This invite was already used {inv.use_count} time(s); allow at least that many.")
+            inv.max_uses = body.max_uses
+        if "expires_in_hours" in sent:
+            inv.expires_at = _now() + timedelta(hours=body.expires_in_hours) if body.expires_in_hours else None
+        if "target_email" in sent:
+            inv.target_email = (body.target_email or "").strip().lower() or None
+        if "target_phone" in sent:
+            inv.target_phone = (body.target_phone or "").strip() or None
+        if "role_id" in sent:
+            inv.role_id = _guest_role(db, org_id, body.role_id).id
+        if "grants" in sent:
+            inv.grants = validate_grants(db, org_id, body.grants)
+        if "membership_days" in sent:
+            inv.membership_days = body.membership_days
+        audit(db, int(current_user.id), "org_guest_invite_updated",
+              f"Guest invite {inv.id}: changed {', '.join(sorted(sent)) or 'nothing'}")
+        db.commit()
+        return _invite_dict(inv, db)
 
     @app.delete("/organization/guest-invites/{invite_id}", status_code=204)
     async def revoke_invite(invite_id: int, current_user=Depends(get_current_user),
