@@ -9797,7 +9797,9 @@ async def giphy_trending(
 # Shareable meeting links. The web app (web.dilarion.xyz) opens /meet/<code>
 # straight into the meeting lobby after sign-in, and the desktop and Android
 # apps catch the same link when it's tapped inside a chat.
-MEETING_LINK_BASE = os.getenv("MEETING_LINK_BASE", "https://web.dilarion.xyz/meet").rstrip("/")
+# Same web app as guest invite links (DILARION_WEB_APP_URL, production's
+# web-dilarion.eibstratoc.com by default); MEETING_LINK_BASE overrides it.
+MEETING_LINK_BASE = (os.getenv("MEETING_LINK_BASE") or f"{org_guests.WEB_APP_URL}/meet").rstrip("/")
 
 
 def _meeting_join_url(join_code: Optional[str]) -> Optional[str]:
