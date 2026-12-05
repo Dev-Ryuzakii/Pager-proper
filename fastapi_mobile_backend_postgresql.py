@@ -94,6 +94,7 @@ import login_approval  # same: the login_requests table
 import reminders  # reminders table
 import org_guests  # cross-organization guest memberships and the active-org context
 from org_guests import active_org_id as _active_org_id, can_reach as _can_reach
+from mutuals import mutuals_preview  # "Ada + 3 mutuals" on invite previews
 import org_roles  # roles, group policies, contact matches
 import whiteboards  # standalone org/group whiteboards
 import ai_agents  # AI page conversations and agent runs
@@ -12643,6 +12644,8 @@ async def preview_group_invite(
         "member_count": len(g.members),
         "disappear_after_hours": g.disappear_after_hours,
         "already_member": is_member,
+        # The people you know in the group (faces + "Ada + 3 mutuals").
+        **mutuals_preview(db, user_id, [m.user_id for m in g.members]),
     }
 
 

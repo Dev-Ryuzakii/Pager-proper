@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session, object_session
 from sqlalchemy.sql import func
 
 from database_models import Base, Group, GroupMember, Organization, User
+from mutuals import mutuals_preview
 
 ORG_HEADER = "X-Dilarion-Org"
 INVITE_LINK_PREFIX = "dilarion://guest-invite/"
@@ -1037,6 +1038,22 @@ def install_org_guest_routes(app: FastAPI, get_current_user, get_database_sessio
             return "This invite was sent to someone else"
         return None
 
+    def _member_ids(db: Session, org_id: int) -> List[int]:
+        """The organization's active people (not the organization account itself)."""
+        return [int(i) for (i,) in db.query(User.id).filter(
+            User.organization_id == org_id, User.is_active == True,  # noqa: E712
+            or_(User.user_type.is_(None), User.user_type != "organization")).all()]
+
+    @app.get("/guest-invites/{token:path}/public")
+    async def public_invite_preview(token: str, db: Session = Depends(get_database_session)):
+        """What the web link page shows before sign-in: the organization's name
+        and size. Anyone holding the link may see this, like a group link."""
+        inv = _load_invite(db, token)
+        return {
+            "organization": {"name": _org_name(db, inv.organization_id)},
+            "member_count": len(_member_ids(db, inv.organization_id)),
+        }
+
     @app.get("/guest-invites/{token:path}/preview")
     async def preview_invite(token: str, current_user=Depends(get_current_user),
                              db: Session = Depends(get_database_session)):
@@ -1045,11 +1062,15 @@ def install_org_guest_routes(app: FastAPI, get_current_user, get_database_sessio
         existing = db.query(OrgGuestMembership).filter(OrgGuestMembership.user_id == int(current_user.id),
                                                        OrgGuestMembership.organization_id == inv.organization_id).first()
         groups = db.query(Group.name).filter(Group.id.in_(g["groups"]["group_ids"] or [-1])).all()
+        member_ids = _member_ids(db, inv.organization_id)
         return {
             "organization": {"id": inv.organization_id, "name": _org_name(db, inv.organization_id)},
             "label": inv.label,
             "already_member": bool(existing and membership_usable(db, existing, current_user)),
             "blocked_reason": _accept_block(db, current_user, inv),
+            # Like a WhatsApp group link: the size, and the people you know there.
+            "member_count": len(member_ids),
+            **mutuals_preview(db, int(current_user.id), member_ids),
             "summary": {
                 "directory": g["directory"]["mode"], "dm": g["dm"], "calls": g["calls"],
                 "groups": [n for (n,) in groups], "drive": g["drive"],
