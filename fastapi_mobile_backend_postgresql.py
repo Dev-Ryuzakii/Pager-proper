@@ -1256,6 +1256,24 @@ class TaskCreate(BaseModel):
         None, description='For breakout tasks: [{"name": "Team A", "usernames": ["alice","bob"]}, ...]'
     )
     recurrence: Optional[str] = Field(None, description="null/daily/weekly/monthly — on completion, spawns the next occurrence")
+    priority: Optional[str] = Field("normal", description="urgent / high / normal / low")
+
+TASK_PRIORITIES = ("urgent", "high", "normal", "low")
+
+def _task_priority(value: Optional[str]) -> str:
+    v = (value or "normal").strip().lower()
+    aliases = {"critical": "urgent", "medium": "normal"}
+    v = aliases.get(v, v)
+    if v not in TASK_PRIORITIES:
+        raise HTTPException(status_code=400, detail="Priority must be urgent, high, normal or low")
+    return v
+
+class TaskUpdate(BaseModel):
+    title: Optional[str] = Field(None, min_length=1, max_length=255)
+    description: Optional[str] = Field(None, max_length=4000)
+    due_at: Optional[datetime] = None
+    clear_due_at: bool = False
+    priority: Optional[str] = None
 
 class TaskStatusUpdate(BaseModel):
     status: str = Field(..., description="open/in_progress/completed/cancelled")
@@ -2175,6 +2193,29 @@ class GroupService:
         """Get all groups (admin only)"""
         return db.query(Group).all()
     
+# App sessions (phone, desktop, linked devices) stay signed in while they
+# are used, like a messaging app: each use pushes the expiry SESSION_IDLE_DAYS
+# out, so only a device left unused that long has to sign in again. Sign-out,
+# remote sign-out from another device and session replacement still end a
+# session at once. Admin and organisation-portal sessions keep a 24 hour limit.
+SESSION_IDLE_DAYS = max(1, int(os.getenv("SESSION_IDLE_DAYS", "30") or "30"))
+LONG_LIVED_SESSION_TYPES = {"mobile", "linked_device"}
+# Push the expiry forward at most this often, so requests don't all write.
+SESSION_EXTEND_EVERY = timedelta(hours=1)
+
+
+def _session_lifetime(session_type: Optional[str]) -> timedelta:
+    if session_type in LONG_LIVED_SESSION_TYPES:
+        return timedelta(days=SESSION_IDLE_DAYS)
+    return timedelta(hours=24)
+
+
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
 class SessionService:
     """Service class for session management"""
     
@@ -2184,8 +2225,7 @@ class SessionService:
         # Generate session token
         session_token = secrets.token_urlsafe(48)
         
-        # Set expiration (24 hours)
-        expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
+        expires_at = datetime.now(timezone.utc) + _session_lifetime(session_type)
         
         session = UserSession(
             user_id=user_id,
@@ -2214,8 +2254,13 @@ class SessionService:
         ).first()
         
         if session:
-            # Update last activity
-            setattr(session, 'last_activity', datetime.now(timezone.utc))
+            now = datetime.now(timezone.utc)
+            setattr(session, 'last_activity', now)
+            if session.session_type in LONG_LIVED_SESSION_TYPES:
+                lifetime = _session_lifetime(session.session_type)
+                current = _as_utc(session.expires_at)
+                if current is None or current < now + lifetime - SESSION_EXTEND_EVERY:
+                    session.expires_at = now + lifetime
             db.commit()
         
         return session
@@ -5851,7 +5896,7 @@ def _linked_device_session(db: Session, token: str, user_id: int) -> Optional[Us
     ).first()
     if not device:
         return None
-    expires = datetime.now(timezone.utc) + timedelta(hours=24)
+    expires = datetime.now(timezone.utc) + _session_lifetime("linked_device")
     row = db.query(UserSession).filter(UserSession.session_token == token).first()
     if row:
         if int(row.user_id) != user_id:
@@ -10506,8 +10551,9 @@ def _task_dict(db: Session, task: Task) -> Dict[str, Any]:
         "task_id": task.id,
         "title": task.title,
         "description": task.description,
-        "due_at": task.due_at.isoformat() if task.due_at else None,
+        "due_at": _iso(task.due_at),
         "status": task.status,
+        "priority": task.priority or "normal",
         "is_breakout": bool(task.is_breakout),
         "group_id": task.group_id,
         "created_by": str(getattr(creator, 'username', '')),
@@ -10675,7 +10721,7 @@ async def create_task(
     task = Task(
         group_id=payload.group_id, created_by_id=user_id, title=payload.title,
         description=payload.description, due_at=payload.due_at, is_breakout=payload.is_breakout,
-        recurrence=payload.recurrence,
+        recurrence=payload.recurrence, priority=_task_priority(payload.priority),
     )
     db.add(task)
     db.commit()
@@ -10858,7 +10904,11 @@ async def list_tasks(
 ):
     """Tasks visible to the caller: created by them, directly assigned to
     them, in a breakout group they're on, or in a group they belong to."""
-    user_id = int(getattr(current_user, 'id', 0))
+    tasks = _visible_tasks_query(db, int(getattr(current_user, 'id', 0))).order_by(Task.created_at.desc()).all()
+    return {"tasks": [_task_dict(db, t) for t in tasks], "count": len(tasks)}
+
+
+def _visible_tasks_query(db: Session, user_id: int):
     my_group_ids = {m.group_id for m in db.query(GroupMember).filter(GroupMember.user_id == user_id).all()}
     assigned_task_ids = {a.task_id for a in db.query(TaskAssignee).filter(TaskAssignee.user_id == user_id).all()}
     my_group_task_group_ids = {g.task_group_id for g in db.query(TaskGroupMember).filter(TaskGroupMember.user_id == user_id).all()}
@@ -10868,16 +10918,105 @@ async def list_tasks(
             g.task_id for g in db.query(TaskGroup).filter(TaskGroup.id.in_(my_group_task_group_ids)).all()
         }
 
-    tasks = db.query(Task).filter(
+    return db.query(Task).filter(
         or_(
             Task.created_by_id == user_id,
             Task.id.in_(assigned_task_ids) if assigned_task_ids else False,
             Task.id.in_(breakout_task_ids) if breakout_task_ids else False,
             Task.group_id.in_(my_group_ids) if my_group_ids else False,
         )
-    ).order_by(Task.created_at.desc()).all()
+    )
 
-    return {"tasks": [_task_dict(db, t) for t in tasks], "count": len(tasks)}
+
+def _can_manage_task(db: Session, task: Task, current_user: User) -> bool:
+    """Creator, site admin, a group admin of the task's group, or org staff
+    with 'assign_tasks' (same people who may add assignees)."""
+    user_id = int(getattr(current_user, 'id', 0))
+    return bool(
+        getattr(current_user, 'is_admin', False)
+        or task.created_by_id == user_id
+        or (task.group_id and _is_group_admin(db, task.group_id, user_id))
+        or _has_org_privilege(current_user, "assign_tasks")
+    )
+
+
+@app.patch("/tasks/{task_id}")
+async def update_task(
+    task_id: int,
+    payload: TaskUpdate,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_database_session),
+):
+    """Edit a task's title, description, deadline or priority."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if not _can_manage_task(db, task, current_user):
+        raise HTTPException(status_code=403, detail="Only the task creator or an admin can edit this task")
+    if payload.title is not None:
+        task.title = payload.title.strip() or task.title
+    if payload.description is not None:
+        task.description = payload.description.strip() or None
+    if payload.clear_due_at:
+        task.due_at = None
+    elif payload.due_at is not None:
+        task.due_at = payload.due_at
+        task.reminder_sent = False
+    if payload.priority is not None:
+        task.priority = _task_priority(payload.priority)
+    db.commit()
+    db.refresh(task)
+    for uid in _task_member_ids(db, task):
+        if uid != int(current_user.id):
+            await ws_manager.send_to_user(uid, {"type": "task_updated", "data": {"task_id": task.id}})
+    AuditService.log_event(db, int(current_user.id), "task_updated", f"Task '{task.title}' (ID {task.id}) edited")
+    background_tasks.add_task(_sync_task_to_google, int(task.id))
+    return _task_dict(db, task)
+
+
+def _task_member_ids(db: Session, task: Task) -> set:
+    ids = {a.user_id for a in db.query(TaskAssignee).filter(TaskAssignee.task_id == task.id).all()}
+    tg_ids = [g.id for g in db.query(TaskGroup).filter(TaskGroup.task_id == task.id).all()]
+    if tg_ids:
+        ids |= {m.user_id for m in db.query(TaskGroupMember).filter(TaskGroupMember.task_group_id.in_(tg_ids)).all()}
+    return {int(i) for i in ids}
+
+
+@app.delete("/tasks/{task_id}/assignees/{username}")
+async def remove_task_assignee(
+    task_id: int,
+    username: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_database_session),
+):
+    """Take someone off a task: a direct assignee, or a member of any of its
+    breakout teams. Their submitted report for the task goes with them."""
+    task = db.query(Task).filter(Task.id == task_id).first()
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    if not _can_manage_task(db, task, current_user):
+        raise HTTPException(status_code=403, detail="Only the task creator or an admin can remove people from this task")
+    u = db.query(User).filter(User.username == username).first()
+    if not u:
+        raise HTTPException(status_code=404, detail="User not found")
+    removed = db.query(TaskAssignee).filter(TaskAssignee.task_id == task.id, TaskAssignee.user_id == u.id).all()
+    for a in removed:
+        db.delete(a)
+    tg_ids = [g.id for g in db.query(TaskGroup).filter(TaskGroup.task_id == task.id).all()]
+    members = db.query(TaskGroupMember).filter(
+        TaskGroupMember.task_group_id.in_(tg_ids or [-1]), TaskGroupMember.user_id == u.id).all()
+    for m in members:
+        db.query(TaskMemberReportRevision).filter(TaskMemberReportRevision.task_group_member_id == m.id).delete()
+        db.delete(m)
+    if not removed and not members:
+        raise HTTPException(status_code=404, detail="That person is not on this task")
+    db.commit()
+    await ws_manager.send_to_user(int(u.id), {"type": "task_unassigned", "data": {"task_id": task.id, "title": task.title}})
+    AuditService.log_event(db, int(current_user.id), "task_assignee_removed",
+                           f"Removed @{username} from task '{task.title}' (ID {task.id})")
+    db.refresh(task)
+    return _task_dict(db, task)
 
 
 @app.get("/tasks/{task_id}")
@@ -11329,7 +11468,19 @@ async def get_meeting_calendar(
             db.rollback()
             logger.warning(f"Google events skipped for user {user_id}: {e}")
 
-    return {"occurrences": result, "count": len(result), "plans": plan_result, "google_events": google_events}
+    # Tasks with a deadline in the range, for the calendar.
+    task_rows = _visible_tasks_query(db, user_id).filter(
+        Task.due_at.isnot(None), Task.due_at >= start.astimezone(timezone.utc).replace(tzinfo=None),
+        Task.due_at <= end.astimezone(timezone.utc).replace(tzinfo=None),
+        Task.status != "cancelled",
+    ).order_by(Task.due_at).all()
+    task_result = [{
+        "task_id": t.id, "title": t.title, "due_at": _iso(t.due_at), "status": t.status,
+        "priority": t.priority or "normal", "group_id": t.group_id,
+    } for t in task_rows]
+
+    return {"occurrences": result, "count": len(result), "plans": plan_result, "google_events": google_events,
+            "tasks": task_result}
 
 
 @app.get("/admin/calendar")

@@ -1321,6 +1321,8 @@ class Task(Base):
     description = Column(Text, nullable=True)
     due_at = Column(DateTime, nullable=True)
     status = Column(String(20), default="open")  # open/in_progress/completed/cancelled
+    # urgent / high / normal / low
+    priority = Column(String(10), default="normal", server_default=text("'normal'"), nullable=True)
     is_breakout = Column(Boolean, default=False)
     compiled_report = Column(Text, nullable=True)  # AI-compiled summary across all TaskGroup reports
     compiled_report_at = Column(DateTime, nullable=True)
