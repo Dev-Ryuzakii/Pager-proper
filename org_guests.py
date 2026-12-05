@@ -41,7 +41,11 @@ from database_models import Base, Group, GroupMember, Organization, User
 ORG_HEADER = "X-Dilarion-Org"
 INVITE_LINK_PREFIX = "dilarion://guest-invite/"
 # Clickable form for chat and email; the clients open it in-app. Same host as meeting links.
-INVITE_WEB_BASE = os.environ.get("GUEST_INVITE_WEB_BASE", "https://web.dilarion.xyz/guest-invite").rstrip("/")
+# The Dilarion web app this server's links open. Production's web app is
+# web-dilarion.eibstratoc.com; the test server sets DILARION_WEB_APP_URL to its
+# own web app in .env. GUEST_INVITE_WEB_BASE still overrides the whole prefix.
+WEB_APP_URL = (os.environ.get("DILARION_WEB_APP_URL") or "https://web-dilarion.eibstratoc.com").strip().rstrip("/")
+INVITE_WEB_BASE = (os.environ.get("GUEST_INVITE_WEB_BASE") or f"{WEB_APP_URL}/guest-invite").rstrip("/")
 
 # ─── Tables ───────────────────────────────────────────────────────────────────
 
