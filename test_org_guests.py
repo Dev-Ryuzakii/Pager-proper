@@ -330,6 +330,20 @@ def test_inbox_follows_active_org(env):
 
 # ─── Admin powers never cross over ───────────────────────────────────────────
 
+def test_org_account_can_join_another_org_as_guest(env):
+    _join(env, who="acme_org")
+    body = {"message": "hello"}
+    # In Globex it is a guest: none of Acme's admin powers.
+    assert env.call("POST", "/organization/broadcast", "acme_org", org=GLOBEX, json=body).status_code == 403
+    assert env.call("GET", "/organization/staff", "acme_org", org=GLOBEX).status_code == 403
+    assert env.call("POST", "/organization/guest-invites", "acme_org", org=GLOBEX, json={}).status_code == 403
+    perms = env.call("GET", "/org/me/permissions", "acme_org", org=GLOBEX).json()
+    assert perms["role"]["key"] == "guest"
+    assert env.call("GET", "/organization/me/privileges", "acme_org", org=GLOBEX).json()["privileges"] == []
+    # At home it is still the organization account.
+    assert env.call("POST", "/organization/broadcast", "acme_org", json=body).status_code == 201
+
+
 def test_home_privileges_stay_home(env):
     _join(env)
     body = {"message": "hello"}
