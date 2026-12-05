@@ -1,9 +1,23 @@
 port: 7880
 rtc:
+  # This is the config the prod container (dilarion-livekit on cmdops) mounts.
+  # The VPS holds 172.16.100.43 behind the MikroTik; 41.242.60.238 is the
+  # router. use_external_ip guessed the public address with STUN, and office
+  # clients could only reach the SFU by hairpinning through the router, which
+  # it does not do: adding a third person, group calls and meetings joined,
+  # got no media, and dropped. Pin the public IP and advertise the LAN IP too.
+  # See livekit/OFFICE_NETWORK_FIX.md.
+  use_external_ip: false
+  node_ip: 41.242.60.238
+  advertise_internal_ip: true
+  ips:
+    includes:
+      - 172.16.100.0/24
+  # ICE over TCP (already forwarded by the router).
   tcp_port: 7881
-  port_range_start: 50000
-  port_range_end: 60000
-  use_external_ip: true
+  # One UDP port for every call instead of 50000-60000.
+  # Router: UDP 7882 -> 172.16.100.43:7882 for people outside the office.
+  udp_port: 7882
 # Replace with your own generated key/secret (see README), and set the SAME
 # values in the backend .env as LIVEKIT_API_KEY / LIVEKIT_API_SECRET.
 keys:

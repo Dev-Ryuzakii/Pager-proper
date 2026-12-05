@@ -15,6 +15,18 @@ rtc:
   # the server", or a black tile on the other side). Pin the address instead.
   use_external_ip: false
   node_ip: 41.242.60.238
+  # Office clients sit on the same LAN as this VPS. With only the public IP
+  # advertised, their media had to hairpin out through the MikroTik and back,
+  # which it does not do: 1:1 calls (direct P2P on the LAN) worked, but any
+  # call that moved onto this SFU - adding a third person, group calls,
+  # meetings - joined and then got no audio/video and dropped. Advertise the
+  # LAN address (172.16.100.43) as well; LAN clients use it, outside clients
+  # use node_ip. Needs a LiveKit build that knows this key: `docker compose
+  # pull livekit` and check the startup log does not warn about it.
+  advertise_internal_ip: true
+  ips:
+    includes:
+      - 172.16.100.0/24
 
   # ICE over TCP. Already reachable through the router.
   tcp_port: 7881
