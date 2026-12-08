@@ -59,6 +59,7 @@ from sqlalchemy.orm import Session
 
 from database_models import User
 
+from .collab import user_extra_info
 from .content import DOCX_MIME, aware, iso, now, write_content
 from .models import DocumentVersion, DriveItem, EditorToken
 from .permissions import ROLE_RANK, effective_role, require_item
@@ -73,6 +74,9 @@ MAX_DOC_BYTES = int(float(os.environ.get("DRIVE_MAX_DOCUMENT_MB", "100")) * 1024
 # With it the editor posts load / modified / saved events to that page.
 EDITOR_PAGE_ORIGIN = os.environ.get("DRIVE_EDITOR_PAGE_ORIGIN", "").strip().rstrip("/")
 _discovery_cache = {"at": 0.0, "actions": None}
+# Address browsers use to reach this API (for signed avatar URLs). The WOPI
+# base is the same public address in production.
+PUBLIC_API_URL = (os.environ.get("DRIVE_PUBLIC_API_URL") or os.environ.get("DRIVE_WOPI_BASE_URL") or "").strip().rstrip("/")
 
 
 def hash_token(token: str) -> str:
@@ -271,6 +275,8 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
             "Size": int(item.size_bytes or 0),
             "UserId": str(user.id),
             "UserFriendlyName": user.full_name or user.username,
+            # Avatar, colour and mail shown to the other people in the document.
+            "UserExtraInfo": user_extra_info(user, PUBLIC_API_URL or str(request.base_url)),
             "Version": str(item.current_version),
             "LastModifiedTime": iso(_content_time(db, item)),
             "UserCanWrite": auth.can_write,
@@ -289,6 +295,12 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
             "HidePrintOption": True,
             "DisableCopy": True,
             "EnableOwnerTermination": False,
+            # Sharing happens in Dilarion (ShareDialog), and the Dilarion header
+            # shows who is in the document; Collabora's own share button and user
+            # list would compete with both. Cursors and their names stay.
+            "EnableShare": False,
+            "IsAdminUser": False,
+            "HideUserList": "desktop,tablet,mobile",
             **({"PostMessageOrigin": EDITOR_PAGE_ORIGIN} if EDITOR_PAGE_ORIGIN else {}),
         }
 

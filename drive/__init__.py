@@ -20,7 +20,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from database_models import Organization
 
 from . import models  # noqa: F401  registers tables on Base
-from . import chat_files, downloads, routes, wopi
+from . import chat_files, collab, downloads, routes, wopi
 from .permissions import is_site_admin
 
 logger = logging.getLogger(__name__)
@@ -47,6 +47,7 @@ def install_drive_routes(app: FastAPI, get_current_user, get_database_session, a
 
     app.include_router(routes.build_router(current_drive_user, get_database_session, audit), tags=["drive"])
     app.include_router(wopi.build_router(current_drive_user, get_database_session, audit), tags=["docs-wopi"])
+    app.include_router(collab.build_router(current_drive_user, get_database_session), tags=["drive-collaboration"])
     app.include_router(chat_files.build_router(current_drive_user, get_database_session, audit), tags=["drive"])
     app.include_router(downloads.build_router(current_drive_user, get_database_session, audit, notify), tags=["drive-downloads"])
 

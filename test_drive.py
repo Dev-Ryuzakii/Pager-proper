@@ -597,3 +597,87 @@ def test_chat_files_show_under_shared_with_me(env, tmp_path, monkeypatch):
     # mallory (another organization) sees none of it.
     names = [i["name"] for i in env.client.get("/drive/items?view=shared", headers=env.as_("mallory")).json()["items"]]
     assert names == []
+
+
+# ── Collaborators: owner, history, presence, editor identity ────────────────
+
+def test_share_returns_share_owner_and_history(env, tmp_path):
+    c, a = env.client, env.as_("alice")
+    doc = _doc(env)
+    r = c.post(f"/drive/items/{doc['id']}/permissions", json={"username": "bob", "role": "viewer"}, headers=a)
+    assert r.status_code == 201
+    assert r.json()["share"]["username"] == "bob" and r.json()["share"]["role"] == "viewer"
+    assert r.json()["previous_role"] is None and r.json()["share"]["color"].startswith("#")
+    r = c.post(f"/drive/items/{doc['id']}/permissions", json={"username": "bob", "role": "editor"}, headers=a)
+    assert r.json()["previous_role"] == "viewer" and r.json()["share"]["role"] == "editor"
+    # Posting the same role again records nothing new.
+    c.post(f"/drive/items/{doc['id']}/permissions", json={"username": "bob", "role": "editor"}, headers=a)
+    c.patch(f"/drive/items/{doc['id']}", json={"visibility": "organization"}, headers=a)
+    bob = env.db.query(User).filter(User.username == "bob").first()
+    assert c.delete(f"/drive/items/{doc['id']}/permissions/{bob.id}", headers=a).status_code == 200
+
+    listing = c.get(f"/drive/items/{doc['id']}/permissions", headers=a).json()
+    assert listing["owner"]["username"] == "alice" and listing["shares"] == []
+
+    events = c.get(f"/drive/items/{doc['id']}/permissions/audit", headers=a).json()["events"]
+    assert [(e["action"], e["old_role"], e["new_role"]) for e in events] == [
+        ("removed", "editor", None), ("visibility", "private", "organization"),
+        ("role_changed", "viewer", "editor"), ("added", None, "viewer")]
+    assert events[-1]["actor"]["name"] == "alice" and events[-1]["target"]["name"] == "bob"
+    # History is for the owner only.
+    assert c.get(f"/drive/items/{doc['id']}/permissions/audit", headers=env.as_("bob")).status_code in (403, 404)
+
+
+def test_presence_heartbeat_list_and_expiry(env, monkeypatch):
+    from datetime import timedelta as td
+
+    from drive.models import DrivePresence
+
+    c, a = env.client, env.as_("alice")
+    doc = _doc(env)
+    c.post(f"/drive/items/{doc['id']}/permissions", json={"username": "bob", "role": "viewer"}, headers=a)
+    assert c.post(f"/docs/{doc['id']}/presence", json={}, headers=a).status_code == 200
+    # A viewer is read-only even if the page says otherwise.
+    assert c.post(f"/docs/{doc['id']}/presence", json={"read_only": False}, headers=env.as_("bob")).status_code == 200
+    users = c.get(f"/drive/items/{doc['id']}/presence", headers=a).json()["users"]
+    assert {(u["username"], u["read_only"]) for u in users} == {("alice", False), ("bob", True)}
+    items = c.get("/drive/items", params={"view": "recent"}, headers=a).json()["items"]
+    assert next(d for d in items if d["id"] == doc["id"])["editing_now"] == 2
+
+    # Leaving and going stale both remove people.
+    assert c.delete(f"/docs/{doc['id']}/presence", headers=env.as_("bob")).status_code == 200
+    db = env.Session()
+    db.query(DrivePresence).update({DrivePresence.seen_at: DrivePresence.seen_at - td(minutes=5)})
+    db.commit()
+    db.close()
+    assert c.get(f"/drive/items/{doc['id']}/presence", headers=a).json()["users"] == []
+    # Outsiders cannot ping or read presence.
+    assert c.post(f"/docs/{doc['id']}/presence", json={}, headers=env.as_("mallory")).status_code in (403, 404)
+    assert c.get(f"/drive/items/{doc['id']}/presence", headers=env.as_("mallory")).status_code in (403, 404)
+
+
+def test_editor_identity_and_signed_avatar(env, tmp_path, monkeypatch):
+    import drive.wopi as wopi
+
+    monkeypatch.setattr(wopi, "PUBLIC_API_URL", "https://api.example.test")
+    pic = tmp_path / "alice.png"
+    pic.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    db = env.Session()
+    alice = db.query(User).filter(User.username == "alice").first()
+    alice.profile_picture_path, alice.email = str(pic), "alice@example.com"
+    db.commit()
+    alice_id = alice.id
+    db.close()
+
+    doc = _doc(env)
+    info = env.client.get(f"/wopi/files/{doc['id']}", params={"access_token": _session(env, doc["id"])}).json()
+    assert info["EnableShare"] is False and info["HideUserList"] == "desktop,tablet,mobile"
+    extra = info["UserExtraInfo"]
+    assert extra["mail"] == "alice@example.com" and extra["color"].startswith("#")
+    assert extra["avatar"].startswith(f"https://api.example.test/drive/avatars/{alice_id}?")
+
+    path = extra["avatar"].replace("https://api.example.test", "")
+    r = env.client.get(path)
+    assert r.status_code == 200 and r.content.startswith(b"\x89PNG")
+    assert env.client.get(path.replace("sig=", "sig=0")).status_code == 404
+    assert env.client.get(f"/drive/avatars/{alice_id}?exp=9999999999&sig=deadbeef").status_code == 404

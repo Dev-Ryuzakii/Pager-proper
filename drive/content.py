@@ -47,10 +47,22 @@ def item_url(item: DriveItem) -> str:
     return f"/drive/items/{item.id}"
 
 
+# Distinct, readable on white. One colour per person everywhere (avatars, Drive, Docs).
+PALETTE = ["#078fc5", "#d83428", "#2e9d5b", "#8e44ad", "#e67e22", "#16a085",
+           "#c0397a", "#5b6abf", "#b8860b", "#0b7a75", "#a0522d", "#6c7a89"]
+
+
+def user_color(user_id) -> str:
+    import hashlib
+
+    digest = hashlib.sha256(f"dilarion-color:{int(user_id)}".encode()).digest()
+    return PALETTE[digest[0] % len(PALETTE)]
+
+
 def person(user) -> Optional[dict]:
     if user is None:
         return None
-    return {"id": int(user.id), "username": user.username, "full_name": user.full_name}
+    return {"id": int(user.id), "username": user.username, "full_name": user.full_name, "color": user_color(user.id)}
 
 
 def people_by_id(db: Session, ids) -> dict:
@@ -113,7 +125,14 @@ def present(db: Session, rows_with_roles) -> list:
     pairs = list(rows_with_roles)
     people = people_by_id(db, [i.owner_id for i, _ in pairs] + [i.updated_by_id for i, _ in pairs])
     stats = folder_stats(db, [i.id for i, _ in pairs if i.kind == "folder"])
-    return [item_dict(i, r, people, stats) for i, r in pairs]
+    from .collab import presence_counts
+
+    live = presence_counts(db, [i.id for i, _ in pairs if i.kind in ("document", "file")])
+    out = [item_dict(i, r, people, stats) for i, r in pairs]
+    for d in out:
+        if d["kind"] in ("document", "file"):
+            d["editing_now"] = live.get(d["id"], 0)
+    return out
 
 
 def write_content(db: Session, item: DriveItem, data: bytes, user_id: int, source: str,
