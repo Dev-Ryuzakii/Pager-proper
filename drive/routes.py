@@ -38,7 +38,7 @@ from database_models import Organization, User
 from org_privileges import is_org_account
 
 from .content import (
-    DOCX_MIME, aware, blank_docx, clean_name, iso, now, person, present, write_content,
+    DOCX_MIME, aware, blank_docx, clean_name, iso, now, person, present, user_color, write_content,
 )
 from .models import DocumentVersion, DownloadRequest, DriveItem, DriveItemPermission, EditorToken, new_id
 from .permissions import (
@@ -47,6 +47,7 @@ from .permissions import (
     user_is_usable,
 )
 from .chat_files import shared_chat_entries
+from .collab import record_permission_event
 from .storage import get_storage
 
 MAX_UPLOAD_BYTES = int(float(os.environ.get("DRIVE_MAX_UPLOAD_MB", "100")) * 1024 * 1024)
@@ -129,6 +130,11 @@ def create_document(db: Session, user, title: Optional[str], parent_id: Optional
     db.commit()
     db.refresh(item)
     return item
+
+
+def _share(p: DriveItemPermission, u: User) -> dict:
+    return {"user_id": int(u.id), "username": u.username, "full_name": u.full_name, "role": p.role,
+            "color": user_color(u.id), "created_at": iso(p.created_at)}
 
 
 def build_router(get_current_user, get_db, audit=None) -> APIRouter:
@@ -299,6 +305,9 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
         if "visibility" in fields and payload.visibility:
             if role != "owner":
                 raise HTTPException(status_code=403, detail="Only the owner can change who can see this")
+            if payload.visibility != item.visibility:
+                record_permission_event(db, item.id, "visibility", current_user,
+                                        old_role=item.visibility, new_role=payload.visibility)
             item.visibility = payload.visibility
         if "parent_id" in fields and payload.parent_id != item.parent_id:
             if payload.parent_id is None:
@@ -336,10 +345,11 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
         item, role = require_item(db, current_user, item_id)
         rows = db.query(DriveItemPermission, User).join(User, User.id == DriveItemPermission.user_id).filter(
             DriveItemPermission.item_id == item.id).all()
+        owner = db.query(User).filter(User.id == item.owner_id).first() if item.owner_id is not None else None
         return {
-            "id": item.id, "owner_id": item.owner_id, "visibility": item.visibility, "your_role": role,
-            "shares": [{"user_id": u.id, "username": u.username, "full_name": u.full_name, "role": p.role,
-                        "created_at": iso(p.created_at)} for p, u in rows],
+            "id": item.id, "owner_id": item.owner_id, "owner": person(owner), "visibility": item.visibility,
+            "your_role": role,
+            "shares": [_share(p, u) for p, u in rows],
         }
 
     @router.post("/drive/items/{item_id}/permissions", status_code=201)
@@ -358,24 +368,35 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
             raise HTTPException(status_code=404, detail="Member not found in your organization")
         row = db.query(DriveItemPermission).filter(DriveItemPermission.item_id == item.id,
                                                    DriveItemPermission.user_id == target.id).first()
+        old_role = row.role if row else None
         if row:
             row.role = payload.role
         else:
-            db.add(DriveItemPermission(item_id=item.id, user_id=int(target.id), role=payload.role,
-                                       granted_by_id=int(current_user.id), created_at=now()))
+            row = DriveItemPermission(item_id=item.id, user_id=int(target.id), role=payload.role,
+                                      granted_by_id=int(current_user.id), created_at=now())
+            db.add(row)
+        if old_role != payload.role:
+            record_permission_event(db, item.id, "role_changed" if old_role else "added", current_user, target,
+                                    old_role=old_role, new_role=payload.role)
         db.commit()
+        db.refresh(row)
         _audit(db, current_user, "drive_item_shared", f"Shared {item.id} with user {target.id} as {payload.role}")
-        return {"status": "shared", "user_id": target.id, "role": payload.role}
+        # Same transaction, so the response is the stored share (role changes are an upsert).
+        return {"status": "shared", "user_id": target.id, "role": payload.role, "previous_role": old_role,
+                "share": _share(row, target)}
 
     @router.delete("/drive/items/{item_id}/permissions/{user_id}")
     async def unshare_item(item_id: str, user_id: int, current_user: User = Depends(get_current_user),
                            db: Session = Depends(get_db)):
         item, _ = require_item(db, current_user, item_id, need="owner")
-        n = db.query(DriveItemPermission).filter(DriveItemPermission.item_id == item.id,
-                                                 DriveItemPermission.user_id == user_id).delete()
-        db.commit()
-        if not n:
+        row = db.query(DriveItemPermission).filter(DriveItemPermission.item_id == item.id,
+                                                   DriveItemPermission.user_id == user_id).first()
+        if not row:
             raise HTTPException(status_code=404, detail="No share for that member")
+        target = db.query(User).filter(User.id == user_id).first()
+        record_permission_event(db, item.id, "removed", current_user, target, old_role=row.role)
+        db.delete(row)
+        db.commit()
         _audit(db, current_user, "drive_item_unshared", f"Removed user {user_id} from {item.id}")
         return {"status": "removed"}
 

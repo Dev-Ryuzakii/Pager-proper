@@ -159,3 +159,37 @@ class DownloadGrant(Base):
     expires_at = Column(DateTime(timezone=True), nullable=False)
     used_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=func.now())
+
+
+class DrivePermissionEvent(Base):
+    """History of who was given, changed or lost access to an item.
+
+    actor_id / target_id have no foreign keys so the history survives account
+    deletion; names are copied for the same reason.
+    """
+    __tablename__ = "drive_permission_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    item_id = Column(String(36), ForeignKey("drive_items.id", ondelete="CASCADE"), nullable=False, index=True)
+    action = Column(String(16), nullable=False)  # added / role_changed / removed / visibility
+    actor_id = Column(Integer, nullable=True)
+    actor_name = Column(String(255), nullable=True)
+    target_id = Column(Integer, nullable=True)
+    target_name = Column(String(255), nullable=True)
+    old_role = Column(String(16), nullable=True)  # for visibility: old visibility
+    new_role = Column(String(16), nullable=True)  # for visibility: new visibility
+    created_at = Column(DateTime(timezone=True), nullable=False, default=func.now(), index=True)
+
+
+class DrivePresence(Base):
+    """Who has a document open right now. The editor page sends a heartbeat
+    every 30 seconds; rows older than PRESENCE_TTL_SECONDS count as gone."""
+    __tablename__ = "drive_presence"
+
+    id = Column(Integer, primary_key=True, index=True)
+    item_id = Column(String(36), ForeignKey("drive_items.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    read_only = Column(Boolean, nullable=False, default=False)
+    seen_at = Column(DateTime(timezone=True), nullable=False, default=func.now(), index=True)
+
+    __table_args__ = (UniqueConstraint("item_id", "user_id", name="uq_drive_presence"),)
