@@ -26,7 +26,8 @@ from .permissions import is_site_admin
 logger = logging.getLogger(__name__)
 
 
-def install_drive_routes(app: FastAPI, get_current_user, get_database_session, audit=None, notify=None) -> None:
+def install_drive_routes(app: FastAPI, get_current_user, get_database_session, audit=None, notify=None,
+                         send_email=None) -> None:
     if getattr(app, "docs_url", None) == "/docs":
         # GET /docs is the recent-documents list; FastAPI's Swagger page would shadow it.
         logger.warning("Swagger UI is mounted at /docs and shadows GET /docs (recent documents); "
@@ -45,7 +46,7 @@ def install_drive_routes(app: FastAPI, get_current_user, get_database_session, a
         user._drive_org_id = picked  # per request; never persisted
         return user
 
-    app.include_router(routes.build_router(current_drive_user, get_database_session, audit), tags=["drive"])
+    app.include_router(routes.build_router(current_drive_user, get_database_session, audit, notify, send_email), tags=["drive"])
     app.include_router(wopi.build_router(current_drive_user, get_database_session, audit), tags=["docs-wopi"])
     app.include_router(collab.build_router(current_drive_user, get_database_session), tags=["drive-collaboration"])
     app.include_router(chat_files.build_router(current_drive_user, get_database_session, audit), tags=["drive"])

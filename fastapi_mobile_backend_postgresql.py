@@ -14227,7 +14227,7 @@ org_guests.install_org_guest_routes(app, get_current_user, get_database_session,
                                     get_admin_user=get_admin_user)
 whiteboards.install_whiteboard_routes(app, get_current_user, get_database_session, _notify_users)
 ai_agents.install_ai_routes(app, get_current_user, get_database_session, _notify_users)
-drive.install_drive_routes(app, get_current_user, get_database_session, _audit, _notify_users)
+drive.install_drive_routes(app, get_current_user, get_database_session, _audit, _notify_users, _send_email_message)
 
 
 # ─── Profile picture ─────────────────────────────────────────────────────────

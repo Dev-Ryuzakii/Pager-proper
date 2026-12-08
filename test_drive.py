@@ -50,7 +50,16 @@ def env(tmp_path):
         return user
 
     app = FastAPI(docs_url=None)
-    drive.install_drive_routes(app, get_current_user, get_db)
+    notified, emailed = [], []
+
+    async def notify(user_ids, payload):
+        notified.append((list(user_ids), payload))
+
+    def send_email(to, subject, text, html_body=None):
+        emailed.append((to, subject, text))
+        return True
+
+    drive.install_drive_routes(app, get_current_user, get_db, None, notify, send_email)
 
     db = Session()
     db.add_all([
@@ -79,6 +88,7 @@ def env(tmp_path):
 
     e = Env()
     e.client, e.db, e.Session = client, db, Session
+    e.notified, e.emailed = notified, emailed
     e.as_ = lambda name: {"X-Test-User": name}
     yield e
     db.close()
@@ -681,3 +691,34 @@ def test_editor_identity_and_signed_avatar(env, tmp_path, monkeypatch):
     assert r.status_code == 200 and r.content.startswith(b"\x89PNG")
     assert env.client.get(path.replace("sig=", "sig=0")).status_code == 404
     assert env.client.get(f"/drive/avatars/{alice_id}?exp=9999999999&sig=deadbeef").status_code == 404
+
+
+def test_share_notifies_in_app_and_by_email(env):
+    import time as _t
+
+    db = env.Session()
+    bob = db.query(User).filter(User.username == "bob").first()
+    bob.email, bob_id = "bob@example.com", bob.id
+    db.commit()
+    db.close()
+    c, a = env.client, env.as_("alice")
+    doc = _doc(env, title="Board plan")
+    c.post(f"/drive/items/{doc['id']}/permissions", json={"username": "bob", "role": "viewer"}, headers=a)
+    assert len(env.notified) == 1
+    ids, payload = env.notified[0]
+    assert ids == [bob_id] and payload["type"] == "drive_item_shared"
+    d = payload["data"]
+    assert d["name"] == "Board plan" and d["role"] == "viewer" and d["changed"] is False
+    assert d["url"].endswith(f"/docs/{doc['id']}") and "Board plan" in d["text"]
+    for _ in range(50):
+        if env.emailed:
+            break
+        _t.sleep(0.02)
+    assert env.emailed and env.emailed[0][0] == "bob@example.com" and "Board plan" in env.emailed[0][1]
+
+    # Role change: in-app only, no second email. Same role again: nothing.
+    c.post(f"/drive/items/{doc['id']}/permissions", json={"username": "bob", "role": "editor"}, headers=a)
+    c.post(f"/drive/items/{doc['id']}/permissions", json={"username": "bob", "role": "editor"}, headers=a)
+    _t.sleep(0.1)
+    assert len(env.notified) == 2 and env.notified[1][1]["data"]["changed"] is True
+    assert len(env.emailed) == 1

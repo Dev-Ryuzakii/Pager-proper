@@ -49,6 +49,7 @@ from .permissions import (
 )
 from .chat_files import shared_chat_entries
 from .collab import record_permission_event
+from .invites import notify_share
 from .storage import get_storage
 
 MAX_UPLOAD_BYTES = int(float(os.environ.get("DRIVE_MAX_UPLOAD_MB", "100")) * 1024 * 1024)
@@ -140,7 +141,7 @@ def _share(p: DriveItemPermission, u: User) -> dict:
             "color": user_color(u.id), "created_at": iso(p.created_at)}
 
 
-def build_router(get_current_user, get_db, audit=None) -> APIRouter:
+def build_router(get_current_user, get_db, audit=None, notify=None, send_email=None) -> APIRouter:
     router = APIRouter()
 
     def _audit(db, user, event, text):
@@ -385,6 +386,9 @@ def build_router(get_current_user, get_db, audit=None) -> APIRouter:
         db.commit()
         db.refresh(row)
         _audit(db, current_user, "drive_item_shared", f"Shared {item.id} with user {target.id} as {payload.role}")
+        if old_role != payload.role and int(target.id) != int(current_user.id):
+            await notify_share(db, item, current_user, target, payload.role, changed=old_role is not None,
+                               notify=notify, send_email=send_email)
         # Same transaction, so the response is the stored share (role changes are an upsert).
         return {"status": "shared", "user_id": target.id, "role": payload.role, "previous_role": old_role,
                 "share": _share(row, target)}
