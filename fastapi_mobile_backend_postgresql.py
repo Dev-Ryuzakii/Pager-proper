@@ -91,6 +91,7 @@ from org_privileges import (
 import meeting_notes
 import self_dm
 import live_captions  # defines its tables on Base, so import before create_all
+import decoy_story  # decoy_stories + message_decoys tables (cover-story engine)
 import login_approval  # same: the login_requests table
 import reminders  # reminders table
 import org_guests  # cross-organization guest memberships and the active-org context
@@ -1658,6 +1659,52 @@ def _recent_decoy_context(rows: List[Message], sender_id: int) -> List[Dict[str,
     return result
 
 
+def _story_meta(db: Session, conv_key: str, people: List[User], recent: List[Message], is_group: bool) -> Dict[str, Any]:
+    """
+    What the cover-story engine (decoy_story.py) may know about a conversation:
+    its key, each participant's id and department, earlier DECOYS (never real
+    content) and, separately, the real names it must never output.
+    """
+    meta: Dict[str, Any] = {"conv_key": conv_key, "is_group": is_group, "participants": [], "forbidden": [],
+                            "history": [], "used_extra": []}
+    try:
+        org_names = set()
+        for person in people:
+            if person is None:
+                continue
+            meta["participants"].append({"id": int(person.id), "department": getattr(person, "department", None)})
+            for value in (getattr(person, "username", None), getattr(person, "full_name", None)):
+                if value:
+                    meta["forbidden"].append(str(value))
+            if getattr(person, "organization_id", None):
+                org_names.add(int(person.organization_id))
+        for org in db.query(Organization).filter(Organization.id.in_(org_names)).all() if org_names else []:
+            meta["forbidden"].append(str(org.name or ""))
+        ids = [int(r.id) for r in recent]
+        captions = {}
+        if ids:
+            captions = {
+                int(d.message_id): str(d.text or "")
+                for d in db.query(decoy_story.MessageDecoy).filter(decoy_story.MessageDecoy.message_id.in_(ids)).all()
+            }
+        for row in reversed(recent):
+            text = str(getattr(row, "decoy_content", "") or "") or captions.get(int(row.id), "")
+            if text.strip():
+                meta["history"].append((int(row.sender_id), text.strip()))
+        meta["used_extra"] = [
+            str(r[0]) for r in db.query(decoy_story.MessageDecoy.text).filter(
+                decoy_story.MessageDecoy.conv_key == conv_key, decoy_story.MessageDecoy.text.isnot(None),
+            ).order_by(decoy_story.MessageDecoy.id.desc()).limit(500).all() if r[0]
+        ]
+    except Exception:
+        logger.exception("decoy story metadata unavailable")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    return meta
+
+
 def _decoy_story(db: Session, conditions: List[Any], sender_id: int, conv_key: str, is_group: bool = False) -> Dict[str, Any]:
     """
     Where this conversation's cover story stands: which day of the story it is,
@@ -1693,7 +1740,7 @@ def _decoy_story(db: Session, conditions: List[Any], sender_id: int, conv_key: s
     }
 
 
-def _direct_decoy_context(db: Session, sender: User, recipient: User) -> Dict[str, Any]:
+def _direct_decoy_context(db: Session, sender: User, recipient: User, exclude_id: Optional[int] = None) -> Dict[str, Any]:
     sender_id = int(getattr(sender, "id", 0))
     recipient_id = int(getattr(recipient, "id", 0))
     conditions = [
@@ -1704,24 +1751,30 @@ def _direct_decoy_context(db: Session, sender: User, recipient: User) -> Dict[st
             and_(Message.sender_id == recipient_id, Message.recipient_id == sender_id),
         ),
     ]
+    if exclude_id is not None:
+        conditions.append(Message.id != exclude_id)
     recent = db.query(Message).filter(
         *conditions, Message.is_deleted == False,
     ).order_by(Message.timestamp.desc()).limit(10).all()
     pair = sorted([sender_id, recipient_id])
+    conv_key = f"dm:{pair[0]}:{pair[1]}"
     return {
         "organization": _organization_name(db, sender),
         "sender_department": getattr(sender, "department", None) or "general operations",
         "recipient_department": getattr(recipient, "department", None) or "another department",
         "conversation_type": "direct coworker conversation",
         "recent_messages": _recent_decoy_context(recent, sender_id),
-        "story": _decoy_story(db, conditions, sender_id, f"dm:{pair[0]}:{pair[1]}"),
+        "story": _decoy_story(db, conditions, sender_id, conv_key),
+        "story_meta": _story_meta(db, conv_key, [sender, recipient], recent, False),
     }
 
 
-def _group_decoy_context(db: Session, sender: User, group_id: int) -> Dict[str, Any]:
+def _group_decoy_context(db: Session, sender: User, group_id: int, exclude_id: Optional[int] = None) -> Dict[str, Any]:
     sender_id = int(getattr(sender, "id", 0))
     group = db.query(Group).filter(Group.id == group_id).first()
     conditions = [Message.group_id == group_id]
+    if exclude_id is not None:
+        conditions.append(Message.id != exclude_id)
     recent = db.query(Message).filter(
         *conditions, Message.is_deleted == False,
     ).order_by(Message.timestamp.desc()).limit(10).all()
@@ -1733,12 +1786,20 @@ def _group_decoy_context(db: Session, sender: User, group_id: int) -> Dict[str, 
         "conversation_type": f"work group: {group_name}",
         "recent_messages": _recent_decoy_context(recent, sender_id),
         "story": _decoy_story(db, conditions, sender_id, f"group:{group_id}", is_group=True),
+        "story_meta": _story_meta(
+            db, f"group:{group_id}",
+            [sender] + db.query(User).join(GroupMember, GroupMember.user_id == User.id).filter(
+                GroupMember.group_id == group_id, User.id != sender_id).limit(200).all(),
+            recent, True,
+        ),
     }
 
 
-def _conference_decoy_context(db: Session, sender: User, conference_id: int) -> Dict[str, Any]:
+def _conference_decoy_context(db: Session, sender: User, conference_id: int, exclude_id: Optional[int] = None) -> Dict[str, Any]:
     sender_id = int(getattr(sender, "id", 0))
     conditions = [Message.conference_id == conference_id]
+    if exclude_id is not None:
+        conditions.append(Message.id != exclude_id)
     recent = db.query(Message).filter(
         *conditions, Message.is_deleted == False,
     ).order_by(Message.timestamp.desc()).limit(10).all()
@@ -1749,17 +1810,25 @@ def _conference_decoy_context(db: Session, sender: User, conference_id: int) -> 
         "conversation_type": "internal meeting chat",
         "recent_messages": _recent_decoy_context(recent, sender_id),
         "story": _decoy_story(db, conditions, sender_id, f"conf:{conference_id}", is_group=True),
+        "story_meta": _story_meta(
+            db, f"conf:{conference_id}",
+            [sender] + db.query(User).join(ConferenceParticipant, ConferenceParticipant.user_id == User.id).filter(
+                ConferenceParticipant.conference_id == conference_id, User.id != sender_id).limit(200).all(),
+            recent, True,
+        ),
     }
 
 
-def _message_decoy_context(db: Session, sender: User, message: Message) -> Dict[str, Any]:
+def _message_decoy_context(db: Session, sender: User, message: Message, exclude_self: bool = False) -> Dict[str, Any]:
+    """Decoy context for an existing message; exclude_self leaves it out of the story state."""
+    exclude_id = int(message.id) if exclude_self and getattr(message, "id", None) else None
     if getattr(message, "group_id", None):
-        return _group_decoy_context(db, sender, int(message.group_id))
+        return _group_decoy_context(db, sender, int(message.group_id), exclude_id)
     if getattr(message, "conference_id", None):
-        return _conference_decoy_context(db, sender, int(message.conference_id))
+        return _conference_decoy_context(db, sender, int(message.conference_id), exclude_id)
     recipient = db.query(User).filter(User.id == message.recipient_id).first()
     if recipient:
-        return _direct_decoy_context(db, sender, recipient)
+        return _direct_decoy_context(db, sender, recipient, exclude_id)
     return {
         "organization": _organization_name(db, sender),
         "sender_department": getattr(sender, "department", None) or "general operations",
@@ -1774,10 +1843,21 @@ def _server_decoy(
     context: Dict[str, Any],
     content_type: str,
     client_decoy: Optional[str],
+    db: Optional[Session] = None,
 ) -> str:
-    """The server owns protected-message decoys; system cards keep their label."""
+    """The server owns protected-message decoys; system cards keep their label.
+
+    Protected messages get the next line of the conversation's cover story
+    (decoy_story.py), worked out from metadata only: the ciphertext's length is
+    used as a rough length hint and its content is never read. Without story
+    state (or if the story engine fails) the previous generator is used.
+    """
     if content_type not in _AI_DECOY_CONTENT_TYPES and client_decoy:
         return client_decoy
+    if db is not None:
+        text = decoy_story.story_text(db, context, length_hint=len(encrypted_content or "") * 3 // 4)
+        if text:
+            return text
     return FakeTextGenerator.generate_decoy_text_for_message(encrypted_content, context=context)
 
 
@@ -1797,6 +1877,7 @@ class MessageService:
             _direct_decoy_context(db, sender, recipient),
             content_type,
             decoy_content,
+            db=db,
         )
 
         return self_dm.create_direct_message(
@@ -1841,6 +1922,7 @@ class MessageService:
             _group_decoy_context(db, sender, group_id),
             content_type,
             decoy_content,
+            db=db,
         )
 
         expires_at = None
@@ -1898,6 +1980,7 @@ class MessageService:
             _conference_decoy_context(db, sender, conference_id),
             content_type,
             decoy_content,
+            db=db,
         )
 
         message = Message(
@@ -13316,9 +13399,10 @@ async def edit_message(
         'decoy_content',
         _server_decoy(
             payload.message,
-            _message_decoy_context(db, current_user, msg),
+            _message_decoy_context(db, current_user, msg, exclude_self=True),
             str(getattr(msg, 'content_type', 'encrypted') or 'encrypted'),
             payload.decoy_content,
+            db=db,
         ),
     )
     setattr(msg, 'is_edited', True)
@@ -14569,6 +14653,11 @@ async def get_decoy_file(
     if not authorized:
         raise HTTPException(status_code=403, detail="Not authorized for this media")
 
+    # Built at send time from the conversation's cover story: same file for everyone.
+    stored = await run_in_threadpool(decoy_story.stored_decoy, db, media_id)
+    if stored is not None and stored.mime == "application/pdf" and stored.file_path:
+        return FileResponse(stored.file_path, media_type="application/pdf")
+
     os.makedirs(DECOY_CACHE_DIR, exist_ok=True)
     cached = os.path.join(DECOY_CACHE_DIR, f"{clean_media_id}.pdf")
     if not os.path.exists(cached):
@@ -14588,6 +14677,7 @@ async def get_decoy_file(
 @app.get("/media/decoy-image/{media_id}")
 async def get_decoy_image(
     media_id: str,
+    request: Request,
     db: Session = Depends(get_database_session),
     current_user: User = Depends(get_current_user)
 ):
@@ -14617,6 +14707,17 @@ async def get_decoy_image(
     if not authorized:
         raise HTTPException(status_code=403, detail="Not authorized for this media")
 
+    # Built at send time from the conversation's cover story: same image for
+    # everyone. Still a JPEG for every current client; a client that asks for
+    # video/mp4 explicitly gets the stock clip of a locked video instead.
+    stored = await run_in_threadpool(decoy_story.stored_decoy, db, media_id)
+    if stored is not None:
+        if stored.mime == "video/mp4" and "video/mp4" in (request.headers.get("accept") or ""):
+            return FileResponse(stored.file_path, media_type="video/mp4")
+        still = stored.poster_path if stored.mime == "video/mp4" else stored.file_path
+        if still and still.endswith(".jpg") and os.path.exists(still):
+            return FileResponse(still, media_type="image/jpeg")
+
     os.makedirs(DECOY_CACHE_DIR, exist_ok=True)
     cached = os.path.join(DECOY_CACHE_DIR, f"{clean_media_id}.jpg")
     if not os.path.exists(cached):
@@ -14642,6 +14743,36 @@ async def get_decoy_image(
         os.replace(tmp, cached)
 
     return FileResponse(cached, media_type="image/jpeg")
+
+
+@app.get("/media/decoy-video/{media_id}")
+async def get_decoy_video(
+    media_id: str,
+    db: Session = Depends(get_database_session),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    The stock clip chosen at send time for a locked video, as video/mp4.
+    404 when the message has none (older message, no PEXELS_API_KEY, or no
+    clip passed the face filter) — the still from /media/decoy-image is the
+    fallback, and it is what every current client shows.
+    """
+    media = db.query(Media).filter(Media.media_id == media_id).first()
+    if not media:
+        raise HTTPException(status_code=404, detail="Media not found")
+    user_id = int(getattr(current_user, 'id', 0))
+    authorized = media.sender_id == user_id or media.recipient_id == user_id
+    if not authorized and media.group_id:
+        authorized = db.query(GroupMember).filter(
+            GroupMember.group_id == media.group_id,
+            GroupMember.user_id == user_id
+        ).first() is not None
+    if not authorized:
+        raise HTTPException(status_code=403, detail="Not authorized for this media")
+    stored = await run_in_threadpool(decoy_story.stored_decoy, db, media_id)
+    if stored is None or stored.mime != "video/mp4" or not stored.file_path or not os.path.exists(stored.file_path):
+        raise HTTPException(status_code=404, detail="No video decoy for this media; use /media/decoy-image")
+    return FileResponse(stored.file_path, media_type="video/mp4")
 
 
 @app.get("/media/decoy-voice/{media_id}")
@@ -14675,14 +14806,20 @@ async def get_decoy_voice(
     # always play back the same words — a decoy that changes between replays
     # tells the listener it is fake.
     os.makedirs(DECOY_CACHE_DIR, exist_ok=True)
+    # The words were chosen at send time from the conversation's cover story,
+    # so every listener hears the same line and it fits the chat around it.
+    stored = await run_in_threadpool(decoy_story.stored_decoy, db, media_id)
+    spoken = str(stored.text or "").strip() if stored is not None and stored.kind == "voice" else ""
     source_stat = os.stat(source)
     voice_version = hashlib.sha256(
         f"{VOICE_DECOY_GENERATOR_VERSION}:{source_stat.st_mtime_ns}:{source_stat.st_size}".encode()
     ).hexdigest()[:12]
+    if spoken:
+        voice_version += "_" + hashlib.sha256(spoken.encode()).hexdigest()[:8]
     cached = os.path.join(DECOY_CACHE_DIR, f"{clean_media_id}_{voice_version}.m4a")
     if not os.path.exists(cached):
         tmp = os.path.join(DECOY_CACHE_DIR, f".tmp_{uuid.uuid4().hex}.m4a")
-        if not await run_in_threadpool(generate_voice_decoy, source, tmp, seed=clean_media_id):
+        if not await run_in_threadpool(generate_voice_decoy, source, tmp, seed=clean_media_id, text=spoken or None):
             if os.path.exists(tmp):
                 os.remove(tmp)
             raise HTTPException(status_code=503, detail="Voice cloning is unavailable on the server")
@@ -18077,6 +18214,46 @@ os.makedirs(DECOY_CACHE_DIR, exist_ok=True)
 
 DECOY_KINDS = {"invoice", "delivery", "minutes", "memo"} | set(IMAGE_DECOY_KINDS)
 
+# Send-time media decoys are built here, one file per message, and served by
+# the /media/decoy-* routes to every viewer.
+decoy_story.configure(db_config.get_session, os.path.join(DECOY_CACHE_DIR, "story"))
+
+
+def _plan_story_media(db: Session, sender: User, message: Message, media: Media) -> None:
+    """
+    Plan the decoy for a file that was just sent, from the conversation's
+    cover story, and build it in the background. Never raises: a failure here
+    only means the view-time decoy routes generate one the old way.
+    """
+    try:
+        context = _message_decoy_context(db, sender, message, exclude_self=True)
+        meta = context.get("story_meta") or {}
+        if not meta.get("conv_key"):
+            return
+        plan = decoy_story.plan_media(
+            db, context,
+            media_id=str(media.media_id),
+            media_kind=decoy_story.media_class(media.media_type, media.content_type, media.filename),
+            decoy_kind=getattr(media, "decoy_kind", None),
+            file_size=int(getattr(media, "file_size", 0) or 0),
+        )
+        if plan is None:
+            return
+        decoy_story.record_media_decoy(db, message_id=int(message.id), media_id=str(media.media_id),
+                                       conv_key=str(meta["conv_key"]), plan=plan)
+        db.commit()
+    except Exception:
+        logger.exception("send-time decoy plan failed for media %s", getattr(media, "media_id", "?"))
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return
+    try:
+        decoy_story.schedule_build(str(media.media_id))
+    except Exception:
+        logger.exception("could not schedule decoy build for %s", media.media_id)
+
 @app.post("/media/upload_raw")
 async def upload_raw_media(
     username: str = Form(...),
@@ -18187,6 +18364,7 @@ async def upload_raw_media(
         db.refresh(media)
         
         logger.info(f"📤 Raw media uploaded: {sender_id} → {recipient.id} ({unique_filename})")
+        _plan_story_media(db, current_user, message, media)
 
         # Tell the recipient right away, same as /messages/send does for text.
         # Without this, pictures, documents and voice notes only showed up after
@@ -18313,6 +18491,7 @@ async def upload_raw_group_media(
         db.refresh(media)
 
         logger.info(f"📤 Raw group media uploaded: {sender_id} → group {group_id} ({unique_filename})")
+        _plan_story_media(db, current_user, message, media)
 
         # Notify all group members via WebSocket, same shape as send_group_message
         members = db.query(GroupMember).filter(GroupMember.group_id == group_id).all()

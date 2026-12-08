@@ -188,9 +188,14 @@ def generate_voice_decoy(
     output_path: str,
     seed: Optional[str] = None,
     target_duration: Optional[float] = None,
+    text: Optional[str] = None,
 ) -> bool:
     """
     Generate a decoy voice note.
+
+    `text`, when given, is the line to speak — the conversation's cover-story
+    line chosen at send time (decoy_story.py), so the voice note fits the chat
+    around it. Without it a phrase is picked from the generic list.
 
     `seed` (pass the media_id) makes the result reproducible: the same note must
     always decoy to the same words. When `target_duration` is omitted, the
@@ -202,10 +207,14 @@ def generate_voice_decoy(
         logger.error(f"[voice_decoy] Source not found: {source_path}")
         return False
 
-    rng = _rng(seed)
-    if target_duration is None:
-        target_duration = _probe_duration(source_path)
-    text = " ".join(_pick_phrases(rng, target_duration))
+    spoken = " ".join((text or "").split())
+    if spoken:
+        text = spoken
+    else:
+        rng = _rng(seed)
+        if target_duration is None:
+            target_duration = _probe_duration(source_path)
+        text = " ".join(_pick_phrases(rng, target_duration))
 
     generated = _generate_tts_decoy(source_path, output_path, text)
     if not generated and os.path.exists(output_path):
