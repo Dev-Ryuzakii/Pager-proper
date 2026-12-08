@@ -437,18 +437,64 @@ def _position(today_senders: Sequence[Any], sender: Any) -> Dict[str, int]:
     return {"turn": max(turn, 0), "extra": extra}
 
 
-def _locate(conv_key: str, day_index: int, turn: int) -> Dict[str, int]:
-    """Map today's turn number onto (thread_no, index within that thread)."""
-    order = _thread_order(conv_key, day_index)
-    thread_no = 0
+def _locate(conv_key: str, day_index: int, turn: int,
+            story: Optional[Mapping[str, Any]] = None) -> Dict[str, int]:
+    """
+    Map today's turn number onto (thread_no, index within that thread).
+
+    Without a story the day's threads are shuffled per day. With a story the
+    conversation's own scenario threads run first, in narrative order, then
+    the generic threads; and the day starts at the story's thread offset so
+    today carries on from where yesterday stopped instead of starting over.
+    """
+    threads = _threads_for(story)
+    if story is None:
+        order = _thread_order(conv_key, day_index)
+        offset = 0
+    else:
+        order = _story_order(conv_key, story)
+        offset = int(story.get("thread_offset") or 0)
+    k = 0
     remaining = turn
     while True:
-        tpl = _THREADS[order[thread_no % len(order)]]
-        n = len(tpl["turns"])
+        template = order[(offset + k) % len(order)]
+        n = len(threads[template]["turns"])
         if remaining < n:
-            return {"thread_no": thread_no, "template": order[thread_no % len(order)], "idx": remaining}
+            return {"thread_no": offset + k, "template": template, "idx": remaining, "local": k}
         remaining -= n
-        thread_no += 1
+        k += 1
+
+
+def _threads_for(story: Optional[Mapping[str, Any]]) -> List[Dict[str, List[str]]]:
+    if story is None:
+        return _THREADS
+    return list(story.get("threads") or []) + _THREADS
+
+
+def _story_order(conv_key: str, story: Mapping[str, Any]) -> List[int]:
+    n_story = len(story.get("threads") or [])
+    generic = list(range(n_story, n_story + len(_THREADS)))
+    random.Random(_seed(conv_key, "story-generic")).shuffle(generic)
+    return list(range(n_story)) + generic
+
+
+def _story_vars(conv_key: str, thread_no: int, story: Mapping[str, Any]) -> Dict[str, str]:
+    """Thread names from the story ledger; only the small talk (doc, time...) varies."""
+    base = _thread_vars(conv_key, 0, thread_no)
+    rng = random.Random(_seed(conv_key, "story-vars", thread_no))
+    docs = list(story.get("docs") or []) or _DOCS
+    base["doc"] = rng.choice(docs)
+    fixed = {str(k): str(v) for k, v in (story.get("vars") or {}).items() if v not in (None, "")}
+    items = list(story.get("items") or [])
+    if items:
+        fixed["item"] = str(items[thread_no % len(items)])
+    if story.get("last_shared"):
+        # Something was just shared in the chat: talk about it.
+        base["doc"] = str(story["last_shared"])
+    base.update(fixed)
+    if "vendor" in fixed:
+        base["client"] = fixed["vendor"]
+    return base
 
 
 # ── Public ────────────────────────────────────────────────────────────────────
@@ -460,13 +506,38 @@ def next_line(
     sender: Any,
     used: Iterable[str] = (),
     is_group: bool = False,
+    story: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """The next line of this conversation's cover story, never one already used."""
+    return next_line_info(conv_key, day_index, today_senders, sender, used, is_group, story)["text"]
+
+
+def next_line_info(
+    conv_key: str,
+    day_index: int,
+    today_senders: Sequence[Any],
+    sender: Any,
+    used: Iterable[str] = (),
+    is_group: bool = False,
+    story: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    next_line() plus where it sits: {"text", "thread_no", "idx", "extra"}.
+
+    `story` (from decoy_story) pins the project, vendor, amounts and so on to
+    the conversation's facts ledger, puts its scenario threads first, and sets
+    the thread offset that carries the storyline across days.
+    """
     used_norm: Set[str] = {_norm(u) for u in used if u}
     pos = _position(today_senders, sender)
-    loc = _locate(conv_key, day_index, pos["turn"])
-    tpl = _THREADS[loc["template"]]
-    fixed = _thread_vars(conv_key, day_index, loc["thread_no"])
+    loc = _locate(conv_key, day_index, pos["turn"], story)
+    tpl = _threads_for(story)[loc["template"]]
+    if story is None:
+        fixed = _thread_vars(conv_key, day_index, loc["thread_no"])
+        keep = ("project", "client")
+    else:
+        fixed = _story_vars(conv_key, loc["thread_no"], story)
+        keep = tuple(k for k in fixed if k not in ("doc", "time", "day", "role", "section", "team"))
 
     if pos["extra"] >= 0:
         # Same person again before the other side answered: add to their own
@@ -484,7 +555,7 @@ def next_line(
         rng = random.Random(_seed(conv_key, day_index, loc["thread_no"], loc["idx"], pos["extra"], variant))
         # Variants past the first may re-pick the free names (doc, time...) but
         # keep the thread's project and client so the story stays consistent.
-        vars_ = dict(fixed) if variant == 0 else {k: fixed[k] for k in ("project", "client")}
+        vars_ = dict(fixed) if variant == 0 else {k: fixed[k] for k in keep if k in fixed}
         text = _fill(base, rng, vars_)
         first_of_day = pos["turn"] == 0 and pos["extra"] < 0 and not today_senders
         if first_of_day:
@@ -492,12 +563,15 @@ def next_line(
             if day_index == 0:
                 openers = [o for o in openers if "yesterday" not in o and "back up" not in o]
             opener = rng.choice(openers)
-            text = f"{opener} {text[:1].lower()}{text[1:]}"
+            names = [str(v) for v in vars_.values() if str(v)[:1].isupper()] + _CLIENTS
+            keep_case = any(text.startswith(n) for n in names)
+            text = f"{opener} {text if keep_case else text[:1].lower() + text[1:]}"
         if variant >= 6:
             tail = _fill(rng.choice(_TAILS), rng, fixed)
             text = f"{text}, {tail[:1].lower()}{tail[1:]}"
         return text
 
+    info = {"thread_no": loc["thread_no"], "idx": loc["idx"], "extra": pos["extra"]}
     # Plain wording first (each follow-up line in turn), then re-picked names,
     # and only then a short tail; whatever is chosen is new to this conversation.
     for lo, hi in ((0, 1), (1, 6), (6, 24)):
@@ -505,9 +579,9 @@ def next_line(
             for variant in range(lo, hi):
                 text = build(variant, base)
                 if _norm(text) not in used_norm:
-                    return text
+                    return {"text": text, **info}
     # Practically unreachable; still unique because of the counter.
-    return f"{build(0, bases[0])} ({len(used_norm) + 1})"
+    return {"text": f"{build(0, bases[0])} ({len(used_norm) + 1})", **info}
 
 
 def planned_line(context: Mapping[str, Any]) -> Optional[str]:
