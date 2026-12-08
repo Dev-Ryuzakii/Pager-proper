@@ -72,6 +72,7 @@ from database_models import ServiceEvent, UptimeTarget, BlockedApp, PolicyViolat
 from database_models import User, Organization, OrganizationAccessRequest, OrgAnnouncement, Message, UserKey, UserSession, AuditLog, MasterToken as DBMasterToken, Media, Call, Group, GroupMember, GroupMessageRead, EmergencyAlert, MonitoringConsent, MonitoringSession, AudioRecording, VideoRecording, LocationTrack, DeviceWipeCommand, GeofenceZone, GeofenceEvent, DeadMansSwitch, RemoteCommand, ConferenceSession, ConferenceParticipant, CommandAuditLog, MDMDeviceProfile, ManagedAndroidDevice, LinkedDevice, DeviceLinkRequest, Meeting, MeetingParticipant, MeetingRecording, MessageReaction, StarredMessage, RetentionPolicy, Webhook, AccountDeletionRequest, PasswordResetRequest, PersonalPlan, GoogleCalendarLink, GoogleCalendarEventLink, Task, TaskAssignee, TaskGroup, TaskGroupMember, TaskMemberReportRevision, ChatSettings, HiddenMessage
 from fake_text_generator import FakeTextGenerator
 from watermark_media import apply_watermark
+import office_preview
 from voice_scrambler import (
     VOICE_DECOY_GENERATOR_VERSION,
     generate_voice_decoy,
@@ -18352,6 +18353,7 @@ async def upload_raw_group_media(
 @app.get("/media/download/{media_id}")
 async def download_raw_media(
     media_id: str, 
+    preview: Optional[str] = Query(None, description="'pdf': return Word, Excel and PowerPoint files as a PDF the apps can show"),
     current_user: User = Depends(get_current_user),
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_database_session)
@@ -18406,6 +18408,18 @@ async def download_raw_media(
         with open(file_path, "rb") as file:
             content = file.read()
 
+        # The apps' viewers show PDFs, not Office layouts. For a preview, turn an
+        # office file into a PDF (it then gets the PDF watermark below). If the
+        # conversion is unavailable the original bytes go out, as before.
+        out_type = str(getattr(media, 'content_type', '') or '')
+        out_name = str(getattr(media, 'filename', '') or media_id)
+        if (preview or '').lower() == 'pdf' and office_preview.is_office_document(content, out_name):
+            pdf = await asyncio.to_thread(office_preview.convert_to_pdf, content, out_name)
+            if pdf:
+                content = pdf
+                out_type = 'application/pdf'
+                out_name = os.path.splitext(out_name)[0] + '.pdf'
+
         # Dynamic leak-trace watermark: stamped with whoever is ACTUALLY
         # downloading this real copy right now, not whoever it was
         # originally addressed to at upload — the two differ for group media
@@ -18414,8 +18428,8 @@ async def download_raw_media(
         try:
             content = apply_watermark(
                 content,
-                str(getattr(media, 'content_type', '') or ''),
-                str(getattr(media, 'filename', '') or ''),
+                out_type,
+                out_name,
                 str(getattr(current_user, 'username', '') or ''),
                 viewed_at=download_time.strftime('%Y-%m-%d %H:%M UTC'),
             )
@@ -18434,9 +18448,9 @@ async def download_raw_media(
         monitor_record_event("media", "download", user_id=user_id)
         return Response(
             content=content,
-            media_type=media.content_type,
+            media_type=out_type or media.content_type,
             headers={
-                "Content-Disposition": f"attachment; filename={media.filename}",
+                "Content-Disposition": f"attachment; filename={out_name}",
                 "Content-Length": str(content_len)
             }
         )
