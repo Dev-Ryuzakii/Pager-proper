@@ -17,7 +17,7 @@ produce the same decoy. A document that changes between openings is a tell.
 import hashlib
 import random
 from datetime import datetime, timedelta
-from typing import List, Optional, Tuple
+from typing import Any, List, Mapping, Optional, Tuple
 
 _FIRST = ["Adebayo", "Chinelo", "Emeka", "Fatima", "Ibrahim", "Ngozi", "Olumide",
           "Sade", "Tunde", "Yemi", "Amaka", "Bello", "Chidi", "Halima", "Kunle"]
@@ -229,6 +229,151 @@ def _memo(rng: random.Random) -> Tuple[str, List[str]]:
 _GENERATORS = [_invoice, _delivery_note, _minutes, _memo]
 
 
+# ── Story versions: filled from the conversation's facts ledger ──────────────
+# The ledger (decoy_story.build_ledger) fixes the vendor, PO and invoice
+# numbers, items and amount, so the invoice an outsider opens shows the same
+# total and reference the chat decoys talk about.
+
+def _date(value: Any, fallback: datetime) -> datetime:
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _story_invoice(rng: random.Random, f: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    company = str(f.get("vendor") or rng.choice(_COMPANIES))
+    issued = _date(f.get("issued"), datetime.now() - timedelta(days=5))
+    due = _date(f.get("due_iso"), issued + timedelta(days=30))
+    number = str(f.get("invoice") or f"INV-{issued.year}-{rng.randint(1000, 9999)}")
+    lines, subtotal = [], 0
+    for name, unit, price, qty in f.get("items") or []:
+        total = int(qty) * int(price)
+        subtotal += total
+        lines.append(f"  {str(name)[:34]:<34}{int(qty):>4} {str(unit)[:8]:<8}{_money(int(price)):>10}{_money(total):>12}")
+    vat = round(subtotal * 0.075)
+    grand = subtotal + vat
+    domain = company.split()[0].lower().strip("&,.") or "accounts"
+    body = [
+        company,
+        f"{rng.randint(4, 180)} {rng.choice(['Marina', 'Awolowo', 'Broad', 'Herbert Macaulay'])} Road, {f.get('city') or rng.choice(_CITIES)}",
+        "",
+        f"INVOICE {number}",
+        f"Date issued: {issued:%d %B %Y}      Payment due: {due:%d %B %Y}",
+        f"Customer PO: {f.get('ref') or '-'}",
+        "",
+        f"Bill to: {f.get('team') or 'Operations'} department - {f.get('project') or 'services'}",
+        f"Contact: {f.get('contact') or _person(rng)}",
+        "",
+        f"  {'Description':<34}{'Qty':>4} {'Unit':<8}{'Rate':>10}{'Amount':>12}",
+        "  " + "-" * 66,
+        *lines,
+        "  " + "-" * 66,
+        f"  {'Subtotal':<56}{_money(subtotal):>12}",
+        f"  {'VAT at 7.5%':<56}{_money(vat):>12}",
+        f"  {'Total due (NGN)':<56}{_money(grand):>12}",
+        "",
+        "Payment by bank transfer by the due date above.",
+        f"Queries: accounts@{domain}.example",
+    ]
+    return f"Invoice {number}", body
+
+
+def _story_delivery(rng: random.Random, f: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    company = str(f.get("vendor") or rng.choice(_COMPANIES))
+    dispatched = _date(f.get("issued"), datetime.now() - timedelta(days=4))
+    delivered = dispatched + timedelta(days=rng.randint(1, 3))
+    number = str(f.get("dn") or f"DN-{rng.randint(10000, 99999)}")
+    lines = [f"  {str(name)[:40]:<40}{int(qty):>5} {unit}" for name, unit, _p, qty in f.get("items") or []]
+    return f"Delivery Note {number}", [
+        company,
+        f"Depot: {f.get('city') or rng.choice(_CITIES)}",
+        "",
+        f"DELIVERY NOTE {number}",
+        f"Dispatched: {dispatched:%d %B %Y}     Delivered: {delivered:%d %B %Y}",
+        f"Customer PO: {f.get('ref') or '-'}     Deliver to: {f.get('place') or 'main site'}",
+        f"Driver: {_person(rng)}     Vehicle: {rng.choice(['LAG', 'ABJ', 'KAN'])}-{rng.randint(100, 999)}-{rng.choice('ABCDEFGH')}{rng.choice('ABCDEFGH')}",
+        "",
+        f"  {'Item':<40}{'Qty':>5} Unit",
+        "  " + "-" * 55,
+        *lines,
+        "  " + "-" * 55,
+        "",
+        f"Supplier contact: {f.get('contact') or _person(rng)}",
+        "Received in good condition by: ______________________",
+        "Signature: ______________________    Date: ______________",
+        "",
+        "Discrepancies must be reported within 48 hours of delivery.",
+    ]
+
+
+def _story_minutes(rng: random.Random, f: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    when = _date(f.get("issued"), datetime.now() - timedelta(days=3))
+    attendees = _people(rng, rng.randint(3, 5))
+    contact = str(f.get("contact") or "")
+    vendor = str(f.get("vendor") or "the supplier")
+    if contact:
+        attendees.append(f"{contact} ({vendor})")
+    project = str(f.get("project") or "project").replace("the ", "", 1)
+    agenda = [str(b) for b in f.get("board") or []][:5] or rng.sample(_AGENDA, 4)
+    due = _date(f.get("due_iso"), when + timedelta(days=10))
+    body = [
+        f"{f.get('team') or 'Operations'} department",
+        "",
+        f"MINUTES: {project.upper()} PROGRESS MEETING",
+        f"Held {when:%d %B %Y} at {rng.randint(9, 15)}:{rng.choice(['00', '15', '30'])}, {f.get('city') or rng.choice(_CITIES)} office",
+        "",
+        f"Chair: {attendees[0]}",
+        "Present: " + ", ".join(attendees),
+        "",
+    ]
+    notes = [
+        f"{vendor} confirmed the schedule; {f.get('count')} {f.get('count_label') or 'items'} in scope.",
+        f"Purchase order {f.get('ref') or ''} raised; invoice expected against it.",
+        f"Target completion {due:%d %B}. No change to the agreed scope.",
+        "Open points to be tracked on the shared tracker.",
+        "Risks reviewed; nothing requiring escalation.",
+    ]
+    for i, item in enumerate(agenda, 1):
+        owner = rng.choice(attendees[:-1] if contact else attendees)
+        body += [f"{i}. {item}", f"   {notes[(i - 1) % len(notes)]}", f"   Action: {owner}.", ""]
+    body.append(f"Next meeting: {(when + timedelta(days=7)):%d %B %Y}.")
+    return "Meeting Minutes", body
+
+
+def _story_memo(rng: random.Random, f: Mapping[str, Any]) -> Tuple[str, List[str]]:
+    when = _date(f.get("issued"), datetime.now() - timedelta(days=2))
+    due = _date(f.get("due_iso"), when + timedelta(days=10))
+    author = _person(rng)
+    subject = str(f.get("memo_subject") or f"Update on {f.get('project') or 'the project'}")
+    return "Internal Memo", [
+        f"{f.get('team') or 'Operations'} department",
+        "",
+        "INTERNAL MEMORANDUM",
+        "",
+        f"To:      All staff, {f.get('city') or rng.choice(_CITIES)} office",
+        f"From:    {author}, {f.get('team') or 'Operations'}",
+        f"Date:    {when:%d %B %Y}",
+        f"Subject: {subject}",
+        "",
+        f"Work on {f.get('project') or 'the project'} is scheduled to complete by {due:%d %B %Y}.",
+        f"{f.get('vendor') or 'Our supplier'} has been engaged under purchase order {f.get('ref') or '-'}.",
+        "",
+        "1. Please follow the schedule circulated by your line manager.",
+        f"2. Questions about access or deliveries go to the {f.get('team') or 'Operations'} team.",
+        f"3. The supplier's contact on site is {f.get('contact') or 'listed on the tracker'}.",
+        "",
+        "Thank you for your cooperation.",
+        "",
+        f"{author}",
+        f"{f.get('team') or 'Operations'}",
+    ]
+
+
+_STORY_DOCS = {"invoice": _story_invoice, "delivery": _story_delivery,
+               "minutes": _story_minutes, "memo": _story_memo}
+
+
 # ── PDF assembly ──────────────────────────────────────────────────────────────
 
 def _escape(s: str) -> str:
@@ -279,6 +424,7 @@ def generate_decoy_document(
     seed: Optional[str] = None,
     target_size: Optional[int] = None,
     kind: Optional[str] = None,
+    facts: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bytes, str]:
     """
     Build a decoy PDF.
@@ -286,6 +432,8 @@ def generate_decoy_document(
     `seed` — pass the media_id so the same file always decoys identically.
     `target_size` — the real file's size in bytes; the decoy is padded towards it.
     `kind` — force one of invoice/delivery/minutes/memo, otherwise chosen by seed.
+    `facts` — the conversation's cover-story ledger (decoy_story.py); fills the
+    document with the story's vendor, references, items and amount.
 
     Returns (pdf_bytes, suggested_filename).
     """
@@ -293,7 +441,11 @@ def generate_decoy_document(
     by_name = {"invoice": _invoice, "delivery": _delivery_note,
                "minutes": _minutes, "memo": _memo}
     generator = by_name.get(kind or "", rng.choice(_GENERATORS))
-    title, lines = generator(rng)
+    if facts and facts.get("items"):
+        story_kind = next(k for k, g in by_name.items() if g is generator)
+        title, lines = _STORY_DOCS[story_kind](rng, facts)
+    else:
+        title, lines = generator(rng)
 
     pdf = _build_pdf(lines, title, pad_to=target_size)
     filename = title.lower().replace(" ", "_") + ".pdf"

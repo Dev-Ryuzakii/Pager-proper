@@ -39,7 +39,9 @@ import io
 import logging
 import os
 import random
-from typing import Optional, Tuple
+import re
+import tempfile
+from typing import Optional, Sequence, Tuple
 
 import httpx
 from PIL import Image
@@ -192,14 +194,28 @@ def _try_pixabay(client: httpx.Client, term: str, rng: random.Random) -> list:
         return []
 
 
-def fetch_web_decoy_image(seed: Optional[str] = None, target_size: Optional[int] = None) -> Optional[Tuple[bytes, str]]:
+def _clean_terms(terms: Optional[Sequence[str]]) -> list:
+    """Story keywords only: short lowercase words, nothing else is ever sent."""
+    out = []
+    for t in terms or []:
+        t = re.sub(r"[^a-z \-]", "", str(t or "").lower()).strip()
+        if 3 <= len(t) <= 40:
+            out.append(t)
+    return out
+
+
+def fetch_web_decoy_image(seed: Optional[str] = None, target_size: Optional[int] = None,
+                          terms: Optional[Sequence[str]] = None) -> Optional[Tuple[bytes, str]]:
     """Returns (jpeg_bytes, source_name) or None if nothing usable was found —
-    callers must fall back to decoy_image.py's local generator on None."""
+    callers must fall back to decoy_image.py's local generator on None.
+
+    `terms` are the conversation's cover-story keywords (decoy_story.py), all
+    fictional; without them a mundane default scene is used."""
     if _get_face_cascade() is False:
         return None
 
     rng = _rng(seed)
-    term = rng.choice(_QUERY_TERMS)
+    term = rng.choice(_clean_terms(terms) or _QUERY_TERMS)
 
     try:
         with httpx.Client(follow_redirects=True, headers=_HEADERS) as client:
@@ -223,4 +239,101 @@ def fetch_web_decoy_image(seed: Optional[str] = None, target_size: Optional[int]
     except Exception as e:
         logger.info(f"Web decoy fetch aborted: {e}")
 
+    return None
+
+
+# ── Video (Pexels) ────────────────────────────────────────────────────────────
+
+VIDEO_MAX_BYTES = int(os.getenv("DECOY_VIDEO_MAX_BYTES", str(20 * 1024 * 1024)))
+
+
+def _video_has_face(mp4: bytes, samples: int = 4) -> bool:
+    """Sample a few frames; any face (or no way to check) rejects the clip."""
+    cascade = _get_face_cascade()
+    if not cascade:
+        return True
+    try:
+        import cv2
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=True) as tmp:
+            tmp.write(mp4)
+            tmp.flush()
+            cap = cv2.VideoCapture(tmp.name)
+            frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            if frames <= 0:
+                cap.release()
+                return True
+            checked = 0
+            for i in range(samples):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(frames * (i + 0.5) / samples))
+                ok, frame = cap.read()
+                if not ok:
+                    continue
+                checked += 1
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                if len(cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(40, 40))):
+                    cap.release()
+                    return True
+            cap.release()
+            return checked == 0
+    except Exception as e:
+        logger.warning(f"Video face check failed, rejecting clip: {e}")
+        return True
+
+
+def fetch_web_decoy_video(seed: Optional[str] = None,
+                          terms: Optional[Sequence[str]] = None) -> Optional[Tuple[bytes, bytes]]:
+    """
+    A short stock clip for a locked video: (mp4_bytes, poster_jpeg) or None.
+
+    Pexels only (needs PEXELS_API_KEY). Only the story's fictional keywords
+    are sent. The poster and sampled frames go through the face filter; the
+    smallest MP4 rendition at least 360px wide is used.
+    """
+    key = os.getenv("PEXELS_API_KEY")
+    if not key or _get_face_cascade() is False:
+        return None
+    rng = _rng(seed)
+    term = rng.choice(_clean_terms(terms) or ["office desk"])
+    try:
+        with httpx.Client(follow_redirects=True, headers=_HEADERS) as client:
+            res = client.get(
+                "https://api.pexels.com/videos/search",
+                params={"query": term, "per_page": 15, "size": "small"},
+                headers={"Authorization": key},
+                timeout=REQUEST_TIMEOUT,
+            )
+            if res.status_code != 200:
+                return None
+            videos = [v for v in res.json().get("videos", []) if 3 <= int(v.get("duration") or 0) <= 40]
+            rng.shuffle(videos)
+            for video in videos[:CANDIDATES_TO_TRY]:
+                files = [f for f in video.get("video_files") or []
+                         if f.get("file_type") == "video/mp4" and f.get("link") and int(f.get("width") or 0) >= 360]
+                if not files or not video.get("image"):
+                    continue
+                files.sort(key=lambda f: int(f.get("width") or 0) * int(f.get("height") or 0))
+                try:
+                    poster = client.get(video["image"], timeout=REQUEST_TIMEOUT)
+                    if poster.status_code != 200 or _contains_face(poster.content):
+                        continue
+                    chunks, size = [], 0
+                    with client.stream("GET", files[0]["link"], timeout=REQUEST_TIMEOUT * 4) as clip:
+                        if clip.status_code != 200:
+                            continue
+                        for chunk in clip.iter_bytes():
+                            size += len(chunk)
+                            if size > VIDEO_MAX_BYTES:
+                                break
+                            chunks.append(chunk)
+                    if size > VIDEO_MAX_BYTES or size < 10000:
+                        continue
+                    mp4 = b"".join(chunks)
+                    if _video_has_face(mp4):
+                        continue
+                    return mp4, _recompress(poster.content, None)
+                except Exception as e:
+                    logger.info(f"Pexels video candidate failed: {e}")
+                    continue
+    except Exception as e:
+        logger.info(f"Pexels video search failed: {e}")
     return None
