@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -103,3 +104,54 @@ def test_idle_socket_closes_after_replacement_in_another_worker(monkeypatch):
 
     ws.close.assert_awaited_once_with(code=4001, reason="session_replaced")
     disconnect.assert_awaited_once_with(ws, 7)
+
+
+def _session_db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from database_models import Base
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)()
+
+
+def _add_session(db, user_id, device_id, platform):
+    row = backend.UserSession(
+        user_id=user_id, session_token=f"tok-{device_id}", session_type="mobile",
+        device_id=device_id, platform=platform, is_active=True,
+        expires_at=datetime.now(timezone.utc) + timedelta(days=1),
+    )
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_desktop_sign_in_signs_out_other_desktops_but_not_phone(monkeypatch):
+    db = _session_db()
+    disconnect = AsyncMock(return_value=1)
+    monkeypatch.setattr(backend.ws_manager, "disconnect_devices", disconnect)
+    desk_a = _add_session(db, 7, "desk-a", "desktop")
+    browser = _add_session(db, 7, "browser", "web")
+    phone = _add_session(db, 7, "phone", "android")
+    other_user = _add_session(db, 8, "desk-x", "desktop")
+    desk_b = _add_session(db, 7, "desk-b", "desktop")
+
+    assert asyncio.run(backend._sign_out_other_desktops(db, desk_b)) == 2
+
+    for row in (desk_a, browser, phone, other_user, desk_b):
+        db.refresh(row)
+    assert not desk_a.is_active and desk_a.logout_reason == "replaced"
+    assert not browser.is_active
+    assert phone.is_active and other_user.is_active and desk_b.is_active
+    disconnect.assert_awaited_once_with(7, {"desk-a", "browser"})
+
+
+def test_phone_sign_in_leaves_desktop_signed_in(monkeypatch):
+    db = _session_db()
+    monkeypatch.setattr(backend.ws_manager, "disconnect_devices", AsyncMock())
+    desk = _add_session(db, 7, "desk-a", "desktop")
+    phone = _add_session(db, 7, "phone", "ios")
+    assert asyncio.run(backend._sign_out_other_desktops(db, phone)) == 0
+    db.refresh(desk)
+    assert desk.is_active

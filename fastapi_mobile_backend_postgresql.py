@@ -7482,10 +7482,44 @@ def _issue_login_session(db: Session, user: User, device_id: Optional[str], devi
     return response, session
 
 
+# An account is open on one computer at a time. Signing in on a desktop or in
+# the browser signs out the other desktop/browser sessions; the phone stays.
+SINGLE_DESKTOP_PLATFORMS = {"desktop", "web"}
+
+
+async def _sign_out_other_desktops(db: Session, session: UserSession) -> int:
+    """Retire this account's other desktop/web sessions and close their sockets.
+    Returns how many sessions were signed out."""
+    if (getattr(session, "platform", None) or "") not in SINGLE_DESKTOP_PLATFORMS:
+        return 0
+    user_id = int(session.user_id)
+    others = db.query(UserSession).filter(
+        UserSession.user_id == user_id,
+        UserSession.id != session.id,
+        UserSession.is_active == True,
+        UserSession.platform.in_(SINGLE_DESKTOP_PLATFORMS),
+    ).all()
+    if not others:
+        return 0
+    devices = set()
+    for row in others:
+        row.is_active = False
+        row.logout_reason = "replaced"
+        if row.device_id and row.device_id != session.device_id:
+            devices.add(row.device_id)
+    db.commit()
+    if devices:
+        # Sockets get code 4001 "session_replaced"; the apps already show
+        # "signed in on another device" and go back to the login screen.
+        await ws_manager.disconnect_devices(user_id, devices)
+    return len(others)
+
+
 async def _finish_approved_login(db: Session, user: User, req) -> Dict[str, Any]:
     response, session = _issue_login_session(db, user, req.device_id, req.device_name, req.platform, req.ip_address)
     req.session_id = int(session.id)
     db.commit()
+    await _sign_out_other_desktops(db, session)
     return response
 
 
@@ -7562,7 +7596,9 @@ async def login_user(login_data: UserLogin, db: Session = Depends(get_database_s
         platform = (login_data.platform or "").lower().strip() or None
         location = await _approximate_location(ip)
 
-        # Signing in never signs the account out anywhere else. If another
+        # Signing in on a phone never signs the account out anywhere else; a
+        # desktop or browser sign-in signs out the other desktop/browser
+        # (_sign_out_other_desktops). If another
         # device is already signed in, a device this account hasn't used
         # before has to be approved first: from a signed-in device, the email
         # link, or the master token. A device it has used (idle-lock unlock,
@@ -7582,6 +7618,7 @@ async def login_user(login_data: UserLogin, db: Session = Depends(get_database_s
 
         first_time_here = last_here is None
         response, session = _issue_login_session(db, user, device_id, device_name, platform, ip)
+        await _sign_out_other_desktops(db, session)
         await _record_auto_login(
             db, user, int(session.id), device_id=device_id, device_name=device_name, platform=platform,
             ip=ip, location=location, request=request, email=first_time_here,
@@ -8510,7 +8547,16 @@ async def conference_invite(
     # The invitee is recorded as pending (is_active False) and only becomes a
     # participant once they accept. Joining someone to a live call without their
     # consent would open their microphone to it.
-    db.add(ConferenceParticipant(conference_id=conference_id, user_id=invitee_id, is_active=False))
+    # Someone who left earlier already has a row: reuse it as the pending
+    # invite. A second row left the old "left" one behind, and the token
+    # check found that instead and refused them after they accepted.
+    prior = _latest_conference_row(db, conference_id, invitee_id)
+    if prior is not None:
+        prior.is_active = False
+        prior.left_at = None
+        prior.status = "admitted"
+    else:
+        db.add(ConferenceParticipant(conference_id=conference_id, user_id=invitee_id, is_active=False))
     db.commit()
 
     existing = db.query(ConferenceParticipant).filter(
@@ -8593,14 +8639,12 @@ async def conference_accept(
     if not conf:
         raise HTTPException(status_code=404, detail="Conference not found or ended")
 
-    part = db.query(ConferenceParticipant).filter(
-        ConferenceParticipant.conference_id == conference_id,
-        ConferenceParticipant.user_id == user_id,
-    ).first()
+    part = _latest_conference_row(db, conference_id, user_id)
     if not part:
         raise HTTPException(status_code=403, detail="You were not invited to this call")
 
     part.is_active = True
+    part.left_at = None
     part.joined_at = datetime.utcnow()
     db.commit()
 
@@ -8768,8 +8812,11 @@ async def conference_leave(
         ConferenceParticipant.is_active == False,
         ConferenceParticipant.left_at.is_(None),
     ).count()
-    if len(remaining) == 0 or (len(remaining) <= 1 and pending == 0):
-        conf = db.query(ConferenceSession).filter(ConferenceSession.id == conference_id).first()
+    conf = db.query(ConferenceSession).filter(ConferenceSession.id == conference_id).first()
+    # A meeting stays open while anyone is still in it: the person who left
+    # may come back, and others may still join by code. Only calls end at one.
+    is_meeting = str(getattr(conf, "kind", "") or "") == "meeting"
+    if len(remaining) == 0 or (not is_meeting and len(remaining) <= 1 and pending == 0):
         if conf and conf.is_active:
             setattr(conf, 'is_active', False)
             setattr(conf, 'ended_at', datetime.now(timezone.utc))
@@ -11557,7 +11604,13 @@ async def join_meeting_by_code(
         db.add(MeetingParticipant(meeting_id=meeting.id, user_id=user_id))
         db.commit()
 
-    if not meeting.conference_id:
+    # The room ends when everyone has left it. The meeting itself is still on
+    # until its time is up, so the next person in starts a new room instead
+    # of being sent to the one that ended.
+    live_conf = db.query(ConferenceSession).filter(
+        ConferenceSession.id == meeting.conference_id,
+    ).first() if meeting.conference_id else None
+    if live_conf is None or not live_conf.is_active:
         # First to hit the code stands up the conference row (bookkeeping only
         # — no LiveKit room exists until someone with an admitted token actually
         # calls /livekit-token), same call_id-omitted path an instant meeting
@@ -11587,7 +11640,6 @@ async def join_meeting_by_code(
         return {"conference_id": conf.id, "status": "admitted", "participants": [], **meta}
 
     # Conference already exists.
-    live_conf = db.query(ConferenceSession).filter(ConferenceSession.id == meeting.conference_id).first()
     meta = _conference_public(db, live_conf)
     existing_admitted = db.query(ConferenceParticipant).filter(
         ConferenceParticipant.conference_id == meeting.conference_id,
@@ -11595,17 +11647,18 @@ async def join_meeting_by_code(
         ConferenceParticipant.status == "admitted",
     ).all()
 
-    my_row = db.query(ConferenceParticipant).filter(
-        ConferenceParticipant.conference_id == meeting.conference_id,
-        ConferenceParticipant.user_id == user_id,
-    ).first()
+    my_row = _latest_conference_row(db, meeting.conference_id, user_id)
 
     if is_host or not meeting.waiting_room_enabled:
         if not my_row:
             db.add(ConferenceParticipant(conference_id=meeting.conference_id, user_id=user_id, status="admitted"))
             db.commit()
-        elif my_row.status != "admitted":
-            setattr(my_row, 'status', 'admitted')
+        else:
+            # Coming back after leaving: the row is still there, marked left.
+            # Make it active again or the LiveKit token is refused.
+            my_row.status = "admitted"
+            my_row.is_active = True
+            my_row.left_at = None
             db.commit()
     else:
         if not my_row:
@@ -11620,6 +11673,11 @@ async def join_meeting_by_code(
             return {"conference_id": meeting.conference_id, "status": "waiting", "participants": [], **meta}
         elif my_row.status == "denied":
             raise HTTPException(status_code=403, detail="The host denied your request to join")
+        elif not my_row.is_active:
+            # Let in earlier and then left: back in without asking again.
+            my_row.is_active = True
+            my_row.left_at = None
+            db.commit()
 
     # Admitted (host, waiting room off, or already let in on a prior call) —
     # join and tell the other active participants to connect to us (mirrors
@@ -11640,6 +11698,16 @@ async def join_meeting_by_code(
         })
 
     return {"conference_id": meeting.conference_id, "status": "admitted", "participants": other_usernames, **meta}
+
+
+def _latest_conference_row(db: Session, conference_id: int, user_id: int) -> Optional[ConferenceParticipant]:
+    """A user's newest participant row in a conference. Older builds added a
+    second row on re-invite; the token endpoint reads the newest one, so every
+    join path has to agree on it."""
+    return db.query(ConferenceParticipant).filter(
+        ConferenceParticipant.conference_id == conference_id,
+        ConferenceParticipant.user_id == user_id,
+    ).order_by(ConferenceParticipant.id.desc()).first()
 
 
 def _conference_host_id(db: Session, conference_id: int, conf: Optional[ConferenceSession] = None) -> int:
