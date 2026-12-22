@@ -202,7 +202,7 @@ def install_login_approval_routes(
     check_two_fa: Callable[[User, str], bool],
     revoke_session: Callable[[Session, int, int], Awaitable[Any]],
     audit: Callable[[Session, int, str, str], Any],
-    public_base_url: Callable[[Optional[Request]], str],
+    public_base_url: Callable[[], str],
 ):
     """
     finish_login(db, user, request) -> the normal /auth/login response, with a
@@ -429,7 +429,7 @@ def install_login_approval_routes(
         except Exception:
             pass
         if getattr(user, "email", None):
-            link = f"{public_base_url(request)}/auth/login-requests/email/{email_token}"
+            link = f"{public_base_url()}/auth/login-requests/email/{email_token}"
             # Don't make the new device wait on SMTP.
             asyncio.create_task(email_request(user, row, link))
             row.email_sent = True
@@ -464,7 +464,7 @@ def install_login_approval_routes(
         db.add(row)
         db.commit()
         if email and getattr(user, "email", None):
-            link = f"{public_base_url(request)}/auth/login-requests/email/{email_token}"
+            link = f"{public_base_url()}/auth/login-requests/email/{email_token}"
             asyncio.create_task(email_new_login(user, row, link))
             row.email_sent = True
             db.commit()
