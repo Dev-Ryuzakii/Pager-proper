@@ -88,6 +88,7 @@ from org_privileges import (
     is_org_account as _is_org_account,
     org_privilege_set as _org_privilege_set,
 )
+import deployment
 import meeting_notes
 import self_dm
 import live_captions  # defines its tables on Base, so import before create_all
@@ -6152,7 +6153,8 @@ async def root():
 @app.get("/health")
 async def health_check():
     """Health check endpoint for Render"""
-    return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
+    return {"status": "healthy", "environment": deployment.environment(),
+            "timestamp": datetime.now(timezone.utc).isoformat()}
 
 @app.get("/status")
 async def get_status(db: Session = Depends(get_database_session)):
@@ -7544,17 +7546,6 @@ async def _current_user_session(
     ).first()
 
 
-def _public_api_url(request: Optional[Request]) -> str:
-    explicit = os.getenv("DILARION_API_URL", "").strip().rstrip("/")
-    if explicit:
-        return explicit
-    if request is None:
-        return ""
-    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
-    return f"{proto}://{host}"
-
-
 _start_login_request, _record_auto_login = login_approval.install_login_approval_routes(
     app,
     get_current_user=get_current_user,
@@ -7569,7 +7560,7 @@ _start_login_request, _record_auto_login = login_approval.install_login_approval
     check_two_fa=login_approval.two_fa_matches,
     revoke_session=_revoke_session_by_id,
     audit=lambda db, uid, kind, text: AuditService.log_event(db, uid, kind, text),
-    public_base_url=_public_api_url,
+    public_base_url=deployment.public_api_url,
 )
 
 
