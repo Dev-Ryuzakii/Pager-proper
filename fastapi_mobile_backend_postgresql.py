@@ -4789,7 +4789,7 @@ async def lifespan(app: FastAPI):
         else:
             logger.info("✅ PostgreSQL database connected successfully")
             try:
-                from database_models import SessionLocal, MeetingRecording
+                from database_models import SessionLocal
                 import meeting_notes as _meeting_notes
                 _stale = SessionLocal()
                 try:

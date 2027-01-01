@@ -18,6 +18,7 @@ from typing import Dict, List, Optional
 from fastapi import Depends, FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, Boolean, Column, DateTime, ForeignKey, Integer, String, UniqueConstraint, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import func
 
@@ -228,15 +229,41 @@ def organization_choices(db: Session, user) -> Optional[List[dict]]:
 
 # ─── Permission logic ─────────────────────────────────────────────────────────
 
-def ensure_builtin_roles(db: Session, org_id: int) -> Dict[str, OrgRole]:
-    have = {r.key: r for r in db.query(OrgRole).filter(OrgRole.organization_id == org_id).all()}
+def _add_missing_roles(db: Session, org_id: int) -> None:
+    have = {key for (key,) in db.query(OrgRole.key).filter(OrgRole.organization_id == org_id).all()}
     for key, (name, perms) in BUILTIN_ROLES.items():
         if key not in have:
-            row = OrgRole(organization_id=org_id, key=key, name=name, permissions=sorted(perms),
-                          is_builtin=True, is_default=(key == "member"))
-            db.add(row)
-            have[key] = row
+            db.add(OrgRole(organization_id=org_id, key=key, name=name, permissions=sorted(perms),
+                           is_builtin=True, is_default=(key == "member")))
     db.flush()
+
+
+def _org_role_rows(db: Session, org_id: int) -> Dict[str, OrgRole]:
+    return {r.key: r for r in db.query(OrgRole).filter(OrgRole.organization_id == org_id).all()}
+
+
+def ensure_builtin_roles(db: Session, org_id: int) -> Dict[str, OrgRole]:
+    """Permission checks call this, often on requests that only read and so never commit.
+
+    Missing roles are saved in their own short transaction. Left uncommitted on `db`,
+    a second request adding the same roles would wait on the unique key, block the
+    event loop, and so stop the first request from ever letting go.
+    """
+    have = _org_role_rows(db, org_id)
+    if BUILTIN_ROLES.keys() <= have.keys():
+        return have
+    with Session(bind=db.get_bind(), autoflush=False) as own:
+        try:
+            _add_missing_roles(own, org_id)
+            own.commit()
+        except IntegrityError:
+            # Someone else just saved them, or the organization itself is still
+            # uncommitted on `db` and can't be seen from here.
+            own.rollback()
+    have = _org_role_rows(db, org_id)
+    if not BUILTIN_ROLES.keys() <= have.keys():
+        _add_missing_roles(db, org_id)
+        have = _org_role_rows(db, org_id)
     return have
 
 
